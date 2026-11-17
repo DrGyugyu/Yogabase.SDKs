@@ -524,8 +524,9 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 Subject = subject,
             };
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (exception is JsonException or FormatException or InvalidOperationException)
         {
+            // InvalidOperationException: GetString on a string that parsed but cannot be read (an escaped lone surrogate).
             throw new YogabaseApiException(502, "token_response_invalid", "The Yogabase authorization server returned an invalid token response.");
         }
 
@@ -887,8 +888,10 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
             return subject;
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (exception is JsonException or FormatException or InvalidOperationException)
         {
+            // The segments are parsed as raw bytes, and System.Text.Json checks a string's UTF-8 and surrogates only when
+            // it is read: GetString throws InvalidOperationException for one that is not UTF-8 or holds a lone surrogate.
             throw InvalidIdentityToken("is not readable");
         }
     }

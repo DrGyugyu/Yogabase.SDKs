@@ -81,6 +81,11 @@ public sealed partial class YogabaseClientTests
     [InlineData("payload-not-json", "id_token_invalid")]
     [InlineData("payload-not-an-object", "id_token_invalid")]
     [InlineData("oversized", "id_token_invalid")]
+    [InlineData("header-invalid-utf8", "id_token_invalid")]
+    [InlineData("audience-invalid-utf8", "id_token_invalid")]
+    [InlineData("subject-invalid-utf8", "id_token_invalid")]
+    [InlineData("subject-lone-surrogate", "id_token_invalid")]
+    [InlineData("access-token-hash-lone-surrogate", "id_token_invalid")]
     [InlineData("not-a-string", "token_response_invalid")]
     public async Task SignInRefusesAnIdentityTokenNotIssuedToThisClientAndStoresNoUserId(string variant, string code)
     {
@@ -94,6 +99,59 @@ public sealed partial class YogabaseClientTests
 
         Assert.Equal((502, code), (refused.StatusCode, refused.Code));
         Assert.DoesNotContain(accessToken, refused.Message, StringComparison.Ordinal);
+        Assert.Null(await store.LoadAsync(TestContext.Current.CancellationToken));
+    }
+
+    // A token whose header names no asymmetric algorithm but which has the shape of a signed JWT (three non-empty
+    // parts), so that the algorithm check refuses it, not the shape check.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("None")]
+    [InlineData("")]
+    [InlineData(null)]
+    [InlineData("HS256")]
+    [InlineData("rs256")]
+    public async Task SignInRefusesAnIdentityTokenNotSignedWithAnAsymmetricAlgorithm(string? algorithm)
+    {
+        var accessToken = EncryptedAccessToken();
+        var header = new Dictionary<string, object>(StringComparer.Ordinal) { ["kid"] = "signing-1", ["typ"] = "JWT" };
+        if (algorithm is not null)
+        {
+            header["alg"] = algorithm;
+        }
+        var idToken = WithHeader(IdentityToken(IdentityClaims(UserA, accessToken)), JsonSerializer.SerializeToUtf8Bytes(header));
+        var store = new InMemoryYogabaseSessionStore();
+        await using var client = TokenEndpointClient(TokenResponse(accessToken, idToken), store);
+
+        var refused = await Assert.ThrowsAsync<YogabaseApiException>(() => client.Auth.SignInWithPasswordAsync("user@example.com", "pw", cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.All(idToken.Split('.'), part => Assert.NotEmpty(part));
+        Assert.Equal((502, "id_token_invalid"), (refused.StatusCode, refused.Code));
+        Assert.Contains("is not signed with an asymmetric algorithm", refused.Message, StringComparison.Ordinal);
+        Assert.Null(await store.LoadAsync(TestContext.Current.CancellationToken));
+    }
+
+    // A string the token response's JSON parses but that cannot be read back as one: an escaped lone surrogate.
+    [Theory]
+    [InlineData("access_token")]
+    [InlineData("refresh_token")]
+    [InlineData("id_token")]
+    public async Task SignInRefusesATokenResponseWithAnUnreadableStringAndStoresNothing(string field)
+    {
+        const string Marker = "unreadable-string";
+        var accessToken = EncryptedAccessToken();
+        var response = field switch
+        {
+            "access_token" => TokenResponse(Marker, idToken: null),
+            "refresh_token" => TokenResponse(accessToken, idToken: null).Replace("refresh-2", Marker, StringComparison.Ordinal),
+            _ => TokenResponse(accessToken, Marker),
+        };
+        var store = new InMemoryYogabaseSessionStore();
+        await using var client = TokenEndpointClient(response.Replace(Marker, LoneSurrogate, StringComparison.Ordinal), store);
+
+        var refused = await Assert.ThrowsAsync<YogabaseApiException>(() => client.Auth.SignInWithPasswordAsync("user@example.com", "pw", cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Equal((502, "token_response_invalid"), (refused.StatusCode, refused.Code));
         Assert.Null(await store.LoadAsync(TestContext.Current.CancellationToken));
     }
 
@@ -250,9 +308,35 @@ public sealed partial class YogabaseClientTests
                 return WithPayload(IdentityToken(claims), "not json"u8.ToArray());
             case "payload-not-an-object":
                 return WithPayload(IdentityToken(claims), "[1]"u8.ToArray());
+            case "header-invalid-utf8":
+                return WithHeader(
+                    IdentityToken(claims),
+                    WithRawString(new(StringComparer.Ordinal) { ["alg"] = "RS256", ["typ"] = "JWT" }, "alg", InvalidUtf8));
+            case "audience-invalid-utf8":
+                return WithPayload(IdentityToken(claims), WithRawString(claims, "aud", InvalidUtf8));
+            case "subject-invalid-utf8":
+                return WithPayload(IdentityToken(claims), WithRawString(claims, "sub", InvalidUtf8));
+            case "subject-lone-surrogate":
+                return WithPayload(IdentityToken(claims), WithRawString(claims, "sub", Encoding.ASCII.GetBytes(LoneSurrogate)));
+            case "access-token-hash-lone-surrogate":
+                return WithPayload(IdentityToken(claims), WithRawString(claims, "at_hash", Encoding.ASCII.GetBytes(LoneSurrogate)));
         }
 
         return IdentityToken(claims);
+    }
+
+    // What System.Text.Json parses as a string but cannot read back as one, and its serializer never writes: a byte that
+    // is not UTF-8, and an escaped high surrogate with no low surrogate after it.
+    private static readonly byte[] InvalidUtf8 = [0xFF];
+    private const string LoneSurrogate = "\\ud800";
+
+    // The object as JSON, with one string member's contents replaced by the given raw bytes.
+    private static byte[] WithRawString(Dictionary<string, object> values, string name, byte[] contents)
+    {
+        const string Marker = "raw-string-contents";
+        var json = JsonSerializer.Serialize(new Dictionary<string, object>(values, StringComparer.Ordinal) { [name] = Marker });
+        var at = json.IndexOf(Marker, StringComparison.Ordinal);
+        return [.. Encoding.UTF8.GetBytes(json[..at]), .. contents, .. Encoding.UTF8.GetBytes(json[(at + Marker.Length)..])];
     }
 
     // The claims the gateway's identity token carries for a user signed in by this client.
@@ -319,6 +403,13 @@ public sealed partial class YogabaseClientTests
         var octets = Encoding.ASCII.GetBytes(accessToken);
         var digest = hash == HashAlgorithmName.SHA512 ? SHA512.HashData(octets) : SHA256.HashData(octets);
         return Base64UrlText(digest[..(digest.Length / 2)]);
+    }
+
+    private static string WithHeader(string token, byte[] header)
+    {
+        var parts = token.Split('.');
+        parts[0] = Base64UrlText(header);
+        return string.Join('.', parts);
     }
 
     private static string WithPayload(string token, byte[] payload)
