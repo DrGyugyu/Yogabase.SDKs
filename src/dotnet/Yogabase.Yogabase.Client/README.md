@@ -76,7 +76,10 @@ the authorize step answers `interactive_login_required`.
   signed JWT, the discovered issuer exactly, this client as audience and authorized party) and to the access token
   beside it (`at_hash`), but its signature is not verified, so `Subject` is for display and correlation, never for
   authorization. An identity token that fails is `502 id_token_invalid`, and nothing is stored. A refresh keeps the
-  user id and refuses an identity token naming another user the same way.
+  user id and refuses an identity token naming another user the same way. A refresh answer the client refuses
+  (`502 id_token_invalid` or `token_response_invalid`) also ends the local session, because the gateway redeemed the
+  refresh token when it answered and would revoke the grant if it came back; sign in again. A refresh the gateway
+  itself refuses or never answers keeps the session.
 - **A live check.** `LiveSmokeTests` signs in, invokes a function, writes and reads an object and, given a topic,
   receives a realtime message. It is skipped unless `YOGABASE_SMOKE_GATEWAY`, `_PUBLISHABLE_KEY`, `_EMAIL`,
   `_PASSWORD` (an existing, confirmed user without MFA), `_FUNCTION_ID` and `_FUNCTION_VERSION` are set;

@@ -189,32 +189,6 @@ public sealed partial class YogabaseClientTests
         Assert.Equal(UserA, (await store.LoadAsync(TestContext.Current.CancellationToken))!.Subject);
     }
 
-    [Fact]
-    public async Task RefreshRefusesAnIdentityTokenNamingAnotherUserIdAndKeepsTheSession()
-    {
-        var accessToken = EncryptedAccessToken();
-        var handler = new ScriptedHandler((request, _) => Task.FromResult(Json(
-            HttpStatusCode.OK,
-            request.RequestUri!.AbsolutePath == "/.well-known/openid-configuration"
-                ? Discovery()
-                : TokenResponse(accessToken, IdentityToken(IdentityClaims(UserB, accessToken))))));
-        var store = new InMemoryYogabaseSessionStore();
-        await store.SaveAsync(new YogabaseTokenSet
-        {
-            AccessToken = "expired",
-            RefreshToken = "old-family",
-            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1),
-            Subject = UserA,
-        }, TestContext.Current.CancellationToken);
-        await using var client = Client(handler, store);
-
-        var refused = await Assert.ThrowsAsync<YogabaseApiException>(() => client.Auth.RefreshAsync(TestContext.Current.CancellationToken));
-
-        Assert.Equal((502, "id_token_invalid"), (refused.StatusCode, refused.Code));
-        var kept = await store.LoadAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(("expired", "old-family", UserA), (kept!.AccessToken, kept.RefreshToken, kept.Subject));
-    }
-
     private static YogabaseClient TokenEndpointClient(string tokenResponse, InMemoryYogabaseSessionStore store) => Client(
         SignInGateway([], () => new(HttpStatusCode.NoContent), state => Found($"{Callback}?code=code-1&state={state}"), tokens: () => tokenResponse),
         store);

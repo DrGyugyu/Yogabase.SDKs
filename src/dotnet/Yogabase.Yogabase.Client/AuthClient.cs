@@ -414,7 +414,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                     ["client_id"] = configuration.OidcPublicClientId,
                     ["refresh_token"] = current.RefreshToken!,
                 },
-                current.Subject,
+                current,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -457,11 +457,12 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         return refreshed.AccessToken;
     }
 
-    // refreshedSubject is the user id of the session a refresh grant continues, or null for a new sign-in.
+    // refreshed is the stored session a refresh grant continues, or null for a new sign-in. The caller holds
+    // sessionMutationGate.
     private async Task<YogabaseSession> ExchangeTokenAsync(
         OidcEndpoints oidc,
         IReadOnlyDictionary<string, string> fields,
-        string? refreshedSubject,
+        YogabaseTokenSet? refreshed,
         CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, oidc.TokenEndpoint)
@@ -482,6 +483,27 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         }
 
         YogabaseTokenSet tokens;
+        try
+        {
+            tokens = ReadTokenResponse(oidc, payload, refreshed?.Subject);
+        }
+        catch (YogabaseApiException) when (refreshed is not null)
+        {
+            // A 2xx answer to a refresh grant means the gateway has redeemed the refresh token it carried, and the
+            // gateway rotates refresh tokens with no reuse leeway: presenting the stored one again would revoke the
+            // whole grant. An answer refused here therefore ends the session instead of keeping a spent token. The
+            // sign-in generation is left alone: this is not a logout, and a sign-in in progress is the way back.
+            await store.ClearAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
+        await store.SaveAsync(tokens, cancellationToken).ConfigureAwait(false);
+        return YogabaseSession.FromTokenSet(tokens);
+    }
+
+    // refreshedSubject is the user id of the session a refresh grant continues, or null.
+    private YogabaseTokenSet ReadTokenResponse(OidcEndpoints oidc, string payload, string? refreshedSubject)
+    {
         try
         {
             using var document = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 });
@@ -515,7 +537,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 }
             }
 
-            tokens = new YogabaseTokenSet
+            return new YogabaseTokenSet
             {
                 AccessToken = accessToken,
                 RefreshToken = OptionalString(root, "refresh_token"),
@@ -529,9 +551,6 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             // InvalidOperationException: GetString on a string that parsed but cannot be read (an escaped lone surrogate).
             throw new YogabaseApiException(502, "token_response_invalid", "The Yogabase authorization server returned an invalid token response.");
         }
-
-        await store.SaveAsync(tokens, cancellationToken).ConfigureAwait(false);
-        return YogabaseSession.FromTokenSet(tokens);
     }
 
     private async Task<YogabaseSession> ExchangeNewSessionAsync(
@@ -551,7 +570,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                     "The local Yogabase session changed while sign-in was in progress.");
             }
 
-            var session = await ExchangeTokenAsync(oidc, fields, refreshedSubject: null, cancellationToken).ConfigureAwait(false);
+            var session = await ExchangeTokenAsync(oidc, fields, refreshed: null, cancellationToken).ConfigureAwait(false);
             Interlocked.Increment(ref sessionGeneration);
             return session;
         }
