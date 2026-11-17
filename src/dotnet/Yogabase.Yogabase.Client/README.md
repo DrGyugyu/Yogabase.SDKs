@@ -70,11 +70,19 @@ the authorize step answers `interactive_login_required`.
   `403 mfa_enrollment_required` (the project requires MFA and the account has none) and
   `429 authentication_rate_limited`. An account with MFA throws `202 mfa_required`; call again with the
   authenticator code as `mfaCode`.
+- **The session names the user.** A sign-in returns a session whose `Subject` is the user's id: the `sub` of the
+  identity token the token endpoint returns for the `openid` scope, which the bootstrap always grants. The access
+  token is never opened, because the gateway encrypts it for itself. The identity token is held to this client (a
+  signed JWT, the discovered issuer exactly, this client as audience and authorized party) and to the access token
+  beside it (`at_hash`), but its signature is not verified, so `Subject` is for display and correlation, never for
+  authorization. An identity token that fails is `502 id_token_invalid`, and nothing is stored. A refresh keeps the
+  user id and refuses an identity token naming another user the same way.
 - **A live check.** `LiveSmokeTests` signs in, invokes a function, writes and reads an object and, given a topic,
   receives a realtime message. It is skipped unless `YOGABASE_SMOKE_GATEWAY`, `_PUBLISHABLE_KEY`, `_EMAIL`,
   `_PASSWORD` (an existing, confirmed user without MFA), `_FUNCTION_ID` and `_FUNCTION_VERSION` are set;
   `_TOPIC` adds the realtime step, and `_CA_FILE` names a PEM certificate to trust when the gateway's own is not
-  one the operating system knows (that run used it). It passed on 2026-10-10 against a local installation (the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function) and on 2026-10-12 through the public gateway name of a standing installation, with a fresh throwaway user. The realtime step did not run in either.
+  one the operating system knows (that run used it). It passed on 2026-10-10 against a local installation (the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function) and on 2026-10-12 through the public gateway name of a standing installation, with a fresh throwaway user. The realtime step did not run in either. Since 2026-11-17 it also checks that the
+  session names the user; that check has not run against an installation yet.
 
 ## Signing in with a provider
 
