@@ -15,6 +15,10 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 {
     private static readonly TimeSpan RefreshSkew = TimeSpan.FromMinutes(1);
     private static readonly char[] EqualsSeparator = { '=' };
+
+    // The gateway's identity token is about a kilobyte; its access token is the large one.
+    private const int MaximumIdentityTokenLength = 64 * 1024;
+    private const int MaximumSubjectLength = 256;
     private readonly YogabaseClientConfiguration configuration;
     private readonly YogabaseClientOptions options;
     private readonly IYogabaseSessionStore store;
@@ -324,7 +328,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         var code = ReadAuthorizationResponse(options.RedirectUri, callback, state);
 
         return await ExchangeNewSessionAsync(
-            oidc.TokenEndpoint,
+            oidc,
             new Dictionary<string, string>
             {
                 ["grant_type"] = "authorization_code",
@@ -403,13 +407,14 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
             var oidc = await GetEndpointsAsync(cancellationToken).ConfigureAwait(false);
             return await ExchangeTokenAsync(
-                oidc.TokenEndpoint,
+                oidc,
                 new Dictionary<string, string>
                 {
                     ["grant_type"] = "refresh_token",
                     ["client_id"] = configuration.OidcPublicClientId,
                     ["refresh_token"] = current.RefreshToken!,
                 },
+                current.Subject,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -452,12 +457,14 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         return refreshed.AccessToken;
     }
 
+    // refreshedSubject is the user id of the session a refresh grant continues, or null for a new sign-in.
     private async Task<YogabaseSession> ExchangeTokenAsync(
-        Uri endpoint,
+        OidcEndpoints oidc,
         IReadOnlyDictionary<string, string> fields,
+        string? refreshedSubject,
         CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        using var request = new HttpRequestMessage(HttpMethod.Post, oidc.TokenEndpoint)
         {
             Content = new FormUrlEncodedContent(fields),
         };
@@ -489,13 +496,32 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 throw new JsonException();
             }
 
+            // The access token is never opened: the gateway encrypts it for itself, and to a client it is opaque.
+            // The user id is the identity token's (the token endpoint returns one for the openid scope); a refresh
+            // without one continues the same user, and one that names another user is refused (OpenID Connect
+            // Core 1.0 §12.2). The gateway serves no userinfo endpoint, so a sign-in without one names no user.
+            var subject = refreshedSubject;
+            if (root.TryGetProperty("id_token", out var idToken))
+            {
+                if (idToken.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(idToken.GetString()))
+                {
+                    throw new JsonException();
+                }
+
+                subject = ReadIdentityTokenSubject(oidc, idToken.GetString()!, accessToken);
+                if (refreshedSubject is not null && !string.Equals(subject, refreshedSubject, StringComparison.Ordinal))
+                {
+                    throw InvalidIdentityToken("names another user than the session it refreshes");
+                }
+            }
+
             tokens = new YogabaseTokenSet
             {
                 AccessToken = accessToken,
                 RefreshToken = OptionalString(root, "refresh_token"),
                 TokenType = "Bearer",
                 ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn),
-                Subject = TryReadJwtSubject(accessToken),
+                Subject = subject,
             };
         }
         catch (Exception exception) when (exception is JsonException or FormatException)
@@ -508,7 +534,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
     }
 
     private async Task<YogabaseSession> ExchangeNewSessionAsync(
-        Uri endpoint,
+        OidcEndpoints oidc,
         IReadOnlyDictionary<string, string> fields,
         long expectedSessionGeneration,
         CancellationToken cancellationToken)
@@ -524,7 +550,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                     "The local Yogabase session changed while sign-in was in progress.");
             }
 
-            var session = await ExchangeTokenAsync(endpoint, fields, cancellationToken).ConfigureAwait(false);
+            var session = await ExchangeTokenAsync(oidc, fields, refreshedSubject: null, cancellationToken).ConfigureAwait(false);
             Interlocked.Increment(ref sessionGeneration);
             return session;
         }
@@ -555,7 +581,8 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         {
             using var document = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
-            var issuer = new Uri(RequiredString(root, "issuer"), UriKind.Absolute);
+            var issuerIdentifier = RequiredString(root, "issuer");
+            var issuer = new Uri(issuerIdentifier, UriKind.Absolute);
             var authorization = new Uri(RequiredString(root, "authorization_endpoint"), UriKind.Absolute);
             var token = new Uri(RequiredString(root, "token_endpoint"), UriKind.Absolute);
             if (!string.Equals(issuer.AbsoluteUri.TrimEnd('/'), configuration.OidcAuthority.TrimEnd('/'), StringComparison.Ordinal)
@@ -574,7 +601,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 throw new JsonException();
             }
 
-            endpoints = new OidcEndpoints(authorization, token);
+            endpoints = new OidcEndpoints(issuerIdentifier, authorization, token);
             return endpoints;
         }
         catch (Exception exception) when (exception is JsonException or UriFormatException)
@@ -803,24 +830,147 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         }
     }
 
-    private static string? TryReadJwtSubject(string token)
+    // The user id an identity token names (OpenID Connect Core 1.0 §2), for display and correlation, never for an
+    // authorization decision: the gateway makes those from the access token. The token came straight from the
+    // issuer's token endpoint over this exchange's own connection, which §3.1.3.7 accepts in place of checking its
+    // signature, and this client holds no keys, so the signature is not checked. What ties the token to this client
+    // and this exchange is: a compact JWS (never unsecured or encrypted) under an asymmetric algorithm, the
+    // discovered issuer exactly, this client as its audience and authorized party, and, when the token carries its
+    // hash (at_hash), the access token beside it. Its times are not compared with this device's clock, so a wrong
+    // clock cannot fail a sign-in the gateway accepted. Anything else refuses the token response; nothing is stored.
+    private string ReadIdentityTokenSubject(OidcEndpoints oidc, string idToken, string accessToken)
     {
+        var parts = idToken.Length <= MaximumIdentityTokenLength ? idToken.Split('.') : Array.Empty<string>();
+        if (parts.Length != 3 || parts.Any(static part => part.Length == 0))
+        {
+            throw InvalidIdentityToken("is not a signed JWT of a bounded size");
+        }
+
         try
         {
-            var parts = token.Split('.');
-            if (parts.Length != 3)
+            using var header = ParseJsonObject(parts[0]);
+            using var payload = ParseJsonObject(parts[1]);
+            var hash = TokenHashFor(OptionalString(header.RootElement, "alg"))
+                ?? throw InvalidIdentityToken("is not signed with an asymmetric algorithm");
+            var claims = payload.RootElement;
+            if (!string.Equals(OptionalString(claims, "iss"), oidc.Issuer, StringComparison.Ordinal))
             {
-                return null;
+                throw InvalidIdentityToken("names another issuer");
             }
-            var payload = parts[1].Replace('-', '+').Replace('_', '/');
-            payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
-            using var document = JsonDocument.Parse(Convert.FromBase64String(payload));
-            return OptionalString(document.RootElement, "sub");
+
+            var clientId = configuration.OidcPublicClientId;
+            var audiences = ReadAudiences(claims);
+            var hasAuthorizedParty = claims.TryGetProperty("azp", out var authorizedParty);
+            if (!audiences.Contains(clientId, StringComparer.Ordinal)
+                || audiences.Count > 1 && !hasAuthorizedParty
+                || hasAuthorizedParty
+                    && (authorizedParty.ValueKind != JsonValueKind.String
+                        || !string.Equals(authorizedParty.GetString(), clientId, StringComparison.Ordinal)))
+            {
+                throw InvalidIdentityToken("was not issued to this client");
+            }
+
+            var subject = OptionalString(claims, "sub");
+            if (string.IsNullOrWhiteSpace(subject)
+                || subject!.Length > MaximumSubjectLength
+                || !string.Equals(subject, subject.Trim(), StringComparison.Ordinal))
+            {
+                throw InvalidIdentityToken("names no usable user id");
+            }
+
+            if (claims.TryGetProperty("at_hash", out var accessTokenHash)
+                && (accessTokenHash.ValueKind != JsonValueKind.String
+                    || !string.Equals(accessTokenHash.GetString(), LeftHalfHash(hash, accessToken), StringComparison.Ordinal)))
+            {
+                throw InvalidIdentityToken("belongs to another access token");
+            }
+
+            return subject;
         }
-        catch (Exception exception) when (exception is FormatException or JsonException)
+        catch (Exception exception) when (exception is JsonException or FormatException)
         {
-            return null;
+            throw InvalidIdentityToken("is not readable");
         }
+    }
+
+    private static YogabaseApiException InvalidIdentityToken(string reason) => new(
+        502,
+        "id_token_invalid",
+        $"The Yogabase authorization server returned an identity token that {reason}.");
+
+    // One base64url segment of a compact JWT, as a JSON object.
+    private static JsonDocument ParseJsonObject(string segment)
+    {
+        var document = JsonDocument.Parse(Base64UrlDecode(segment), new JsonDocumentOptions { MaxDepth = 16 });
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            throw new JsonException();
+        }
+
+        return document;
+    }
+
+    private static byte[] Base64UrlDecode(string value)
+    {
+        if (value.Length % 4 == 1
+            || value.Any(static character => !(character is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_')))
+        {
+            throw new FormatException();
+        }
+
+        var base64 = value.Replace('-', '+').Replace('_', '/');
+        return Convert.FromBase64String(base64.PadRight(base64.Length + (4 - base64.Length % 4) % 4, '='));
+    }
+
+    // aud is one string or an array of strings (RFC 7519 §4.1.3); any other shape names no audience.
+    private static List<string> ReadAudiences(JsonElement claims)
+    {
+        var audiences = new List<string>();
+        if (!claims.TryGetProperty("aud", out var audience))
+        {
+            return audiences;
+        }
+        if (audience.ValueKind == JsonValueKind.String)
+        {
+            audiences.Add(audience.GetString()!);
+            return audiences;
+        }
+        if (audience.ValueKind != JsonValueKind.Array)
+        {
+            return audiences;
+        }
+
+        foreach (var item in audience.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return new List<string>();
+            }
+            audiences.Add(item.GetString()!);
+        }
+        return audiences;
+    }
+
+    // The hash behind an at_hash, by the identity token's signing algorithm: the asymmetric JWS algorithms only.
+    // "none" is unsigned, and an HMAC would be keyed with a client secret that a public client does not have.
+    private static HashAlgorithmName? TokenHashFor(string? algorithm) => algorithm switch
+    {
+        "RS256" or "PS256" or "ES256" => HashAlgorithmName.SHA256,
+        "RS384" or "PS384" or "ES384" => HashAlgorithmName.SHA384,
+        "RS512" or "PS512" or "ES512" => HashAlgorithmName.SHA512,
+        _ => null,
+    };
+
+    // OpenID Connect Core 1.0 §3.1.3.6: base64url of the left half of the hash of the access token's ASCII octets.
+    private static string LeftHalfHash(HashAlgorithmName name, string accessToken)
+    {
+        using var hash = IncrementalHash.CreateHash(name);
+        hash.AppendData(Encoding.ASCII.GetBytes(accessToken));
+        var digest = hash.GetHashAndReset();
+        var half = new byte[digest.Length / 2];
+        Array.Copy(digest, half, half.Length);
+        return Base64Url(half);
     }
 
     private static bool SameOrigin(Uri left, Uri right) =>
@@ -835,12 +985,15 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
     private sealed class OidcEndpoints
     {
-        internal OidcEndpoints(Uri authorizationEndpoint, Uri tokenEndpoint)
+        internal OidcEndpoints(string issuer, Uri authorizationEndpoint, Uri tokenEndpoint)
         {
+            Issuer = issuer;
             AuthorizationEndpoint = authorizationEndpoint;
             TokenEndpoint = tokenEndpoint;
         }
 
+        // The discovery document's issuer identifier, verbatim: an identity token's iss must equal it exactly.
+        internal string Issuer { get; }
         internal Uri AuthorizationEndpoint { get; }
         internal Uri TokenEndpoint { get; }
     }

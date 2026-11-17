@@ -97,6 +97,8 @@ public sealed class YogabaseTokenSet
     public string? RefreshToken { get; set; }
     public string TokenType { get; set; } = "Bearer";
     public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>The signed-in user's id, as <see cref="YogabaseSession.Subject"/> describes it.</summary>
     public string? Subject { get; set; }
 }
 
@@ -105,6 +107,15 @@ public sealed class YogabaseSession
     public string AccessToken { get; set; } = string.Empty;
     public string TokenType { get; set; } = "Bearer";
     public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>
+    /// The signed-in user's id: the <c>sub</c> of the identity token the gateway's token endpoint returns for the
+    /// <c>openid</c> scope, checked against this client (issuer, audience, authorized party) and against the access
+    /// token beside it (<c>at_hash</c>), but not signature-verified. Use it to display or correlate the user, never to
+    /// authorize anything. The access token is never opened: the gateway encrypts it for itself. A refresh keeps the
+    /// id, and refuses (<c>502 id_token_invalid</c>) an identity token that names another user. <see langword="null"/>
+    /// when the sign-in returned no identity token.
+    /// </summary>
     public string? Subject { get; set; }
 
     internal static YogabaseSession FromTokenSet(YogabaseTokenSet tokens) => new()

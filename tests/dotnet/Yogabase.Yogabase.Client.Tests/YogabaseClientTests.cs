@@ -14,7 +14,7 @@ using Yogabase.Yogabase;
 
 namespace Yogabase.Tests;
 
-public sealed class YogabaseClientTests
+public sealed partial class YogabaseClientTests
 {
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 
@@ -1273,11 +1273,13 @@ public sealed class YogabaseClientTests
 
     // The gateway's headless sign-in routes, recording each call. `authorize` receives the state it was sent. `login`
     // answers /auth/login and the external callback alike (both set the cookie); each external start gets the next state.
+    // `tokens` is the token endpoint's answer (TokenBody unless given).
     private static ScriptedHandler SignInGateway(
         List<(string Path, string Query, string Body)> seen,
         Func<HttpResponseMessage> login,
         Func<string, HttpResponseMessage> authorize,
-        Func<string>? discovery = null)
+        Func<string>? discovery = null,
+        Func<string>? tokens = null)
     {
         var starts = 0;
         return new(async (request, cancellationToken) =>
@@ -1291,7 +1293,7 @@ public sealed class YogabaseClientTests
                 "/auth/mfa/verify" => new HttpResponseMessage(HttpStatusCode.NoContent),
                 "/.well-known/openid-configuration" => Json(HttpStatusCode.OK, (discovery ?? Discovery)()),
                 "/connect/authorize" => authorize(ParseQuery(uri.Query)["state"]),
-                _ => Json(HttpStatusCode.OK, TokenBody),
+                _ => Json(HttpStatusCode.OK, tokens is null ? TokenBody : tokens()),
             };
         });
     }
