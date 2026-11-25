@@ -470,22 +470,37 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             Content = new FormUrlEncodedContent(fields),
         };
         using var response = await RequireTransport().SendExternalAsync(request, cancellationToken).ConfigureAwait(false);
-        var payload = await YogabaseHttpContent.ReadBoundedStringAsync(
-            response.Content,
-            256 * 1024,
-            cancellationToken).ConfigureAwait(false);
+        var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             var code = "token_request_failed";
             var message = "The Yogabase authorization server rejected the token request.";
-            TryReadOAuthError(payload, ref code, ref message);
+            if (payload is not null)
+            {
+                TryReadOAuthError(payload, ref code, ref message);
+            }
+
+            // invalid_grant on a refresh grant says the refresh token itself is invalid, expired, revoked or already
+            // redeemed (RFC 6749 section 5.2): no later refresh can succeed, so the session ends here instead of
+            // reporting a signed-in user whose every call fails. This is also where a refresh whose 2xx answer never
+            // arrived (a cancelled call, a dropped connection) ends, when its next refresh replays the spent token.
+            // Any other refusal says nothing about the token and keeps the session.
+            if (refreshed is not null
+                && (int)response.StatusCode == 400
+                && string.Equals(code, "invalid_grant", StringComparison.Ordinal))
+            {
+                await store.ClearAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             throw new YogabaseApiException((int)response.StatusCode, code, message);
         }
 
         YogabaseTokenSet tokens;
         try
         {
-            tokens = ReadTokenResponse(oidc, payload, refreshed?.Subject);
+            tokens = payload is null
+                ? throw new YogabaseApiException(502, "token_response_invalid", "The Yogabase authorization server returned an invalid token response.")
+                : ReadTokenResponse(oidc, payload, refreshed?.Subject);
         }
         catch (YogabaseApiException) when (refreshed is not null)
         {
@@ -593,13 +608,10 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         {
             throw new YogabaseApiException((int)response.StatusCode, "oidc_discovery_unavailable", "Yogabase OIDC discovery is unavailable.");
         }
-        var payload = await YogabaseHttpContent.ReadBoundedStringAsync(
-            response.Content,
-            256 * 1024,
-            cancellationToken).ConfigureAwait(false);
+        var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
         try
         {
-            using var document = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 32 });
+            using var document = JsonDocument.Parse(payload ?? throw new JsonException(), new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
             var issuerIdentifier = RequiredString(root, "issuer");
             var issuer = new Uri(issuerIdentifier, UriKind.Absolute);
@@ -624,8 +636,9 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             endpoints = new OidcEndpoints(issuerIdentifier, authorization, token);
             return endpoints;
         }
-        catch (Exception exception) when (exception is JsonException or UriFormatException)
+        catch (Exception exception) when (exception is JsonException or UriFormatException or InvalidOperationException)
         {
+            // InvalidOperationException: GetString on a string that parsed but cannot be read (an escaped lone surrogate).
             throw new YogabaseApiException(502, "oidc_discovery_invalid", "Yogabase OIDC discovery returned an invalid document.");
         }
     }
@@ -845,8 +858,23 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             code = OptionalString(document.RootElement, "error") ?? code;
             message = OptionalString(document.RootElement, "error_description") ?? message;
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
+            // A refusal whose body is not a readable OAuth error keeps its status and the code and message given.
+        }
+    }
+
+    // A discovery or token answer's body as text, or null when it is larger than such an answer may be or is not
+    // UTF-8. The caller names the refusal: nothing of the body is quoted in it.
+    private static async Task<string?> ReadBoundedTextAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await YogabaseHttpContent.ReadBoundedStringAsync(content, 256 * 1024, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is System.IO.InvalidDataException or DecoderFallbackException)
+        {
+            return null;
         }
     }
 

@@ -114,7 +114,8 @@ public sealed class YogabaseSession
     /// token beside it (<c>at_hash</c>), but not signature-verified. Use it to display or correlate the user, never to
     /// authorize anything. The access token is never opened: the gateway encrypts it for itself. A refresh keeps the
     /// id, and refuses (<c>502 id_token_invalid</c>) an identity token that names another user; a refused refresh
-    /// answer ends the local session, because the gateway has already spent the refresh token it answered.
+    /// answer ends the local session, because the gateway has already spent the refresh token it answered, and so does
+    /// a refresh the gateway refuses as <c>400 invalid_grant</c>.
     /// <see langword="null"/> when the sign-in returned no identity token.
     /// </summary>
     public string? Subject { get; set; }
