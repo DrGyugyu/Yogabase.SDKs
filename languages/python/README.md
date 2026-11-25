@@ -85,7 +85,15 @@ asyncio.run(main())
 - **The session** holds `access_token`, `refresh_token` and `project_id` (the bootstrap's, which the
   Jobs and schedules clients ask for). It refreshes its rotating tokens a minute before they expire,
   once however many calls are waiting, and adds the bearer only to requests for the gateway origin.
-  The authored clients take `access_token=session.get_access_token`.
+  The authored clients take `access_token=session.get_access_token`. It does not name the user: the
+  gateway encrypts its access tokens for itself, and this client does not read the identity token.
+- **A refresh can end the session.** The gateway rotates refresh tokens, so once it answers a refresh
+  with a 200 it has redeemed the one sent. An answer the client then refuses
+  (`502 token_response_invalid`: not JSON, no bearer access token, a lifetime that is not a whole number
+  of seconds from 1 to 86400, a token that is not printable ASCII) empties `access_token` and sets
+  `refresh_token` to `None` instead of keeping a spent token, and so does a refresh the gateway refuses
+  as `400 invalid_grant`. After either, `get_access_token` raises `401 authentication_required` until
+  the user signs in again. Any other refusal, and a refresh that is never answered, keeps the tokens.
 - **`HttpxRequestAdapter` ignores its `base_url` argument** in the pinned Kiota version (it reads the
   http client's), so set `adapter.base_url` after constructing it. Left unset, the generated client
   falls back to the placeholder `https://{gatewayHost}`.

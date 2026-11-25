@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from contextlib import nullcontext
@@ -34,9 +35,22 @@ def _refusal(response: httpx.Response) -> YogabaseAuthError:
     return YogabaseAuthError(problem.message, problem.status, error if isinstance(error, str) else problem.code, problem.correlation_id)
 
 
+_TOKEN = re.compile(r"[\x20-\x7e]+")  # an access or refresh token as RFC 6749 appendix A writes one: printable ASCII
+
+
+def _is_token(value: Any) -> bool:
+    return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
+
+
 class YogabaseSession(AuthenticationProvider):
     """A signed-in user's tokens, refreshed when about to expire. It is the Kiota authentication provider (the
-    bearer goes to the gateway only); the authored clients take ``get_access_token`` as their ``access_token``."""
+    bearer goes to the gateway only); the authored clients take ``get_access_token`` as their ``access_token``.
+
+    A refresh can end the session: the gateway rotates refresh tokens with no reuse leeway, so a 200 answer has redeemed the
+    one sent whatever its body turned out to be, and ``400 invalid_grant`` says the token is invalid, expired, revoked or
+    already redeemed (RFC 6749 section 5.2). After either, ``access_token`` is empty, ``refresh_token`` is ``None`` and
+    ``get_access_token`` raises ``401 authentication_required`` until the user signs in again. Any other refusal, and a
+    refresh that is never answered, keeps the tokens. The session does not name the user."""
 
     def __init__(self, gateway_host: str, project_id: str, client_id: str, token_endpoint: str, http_client: httpx.AsyncClient | None) -> None:
         self.gateway_host, self.project_id = gateway_host, project_id
@@ -49,6 +63,8 @@ class YogabaseSession(AuthenticationProvider):
             if self.refresh_token and time.monotonic() > self._expires_at - 60:
                 async with _open(self._http_client) as http:
                     await self._token_request(http, {"grant_type": "refresh_token", "refresh_token": self.refresh_token})
+            if not self.access_token:
+                raise YogabaseAuthError("This session has ended: sign in again.", 401, "authentication_required")
             return self.access_token
 
     async def authenticate_request(self, request: RequestInformation, additional_authentication_context: dict[str, Any] | None = None) -> None:
@@ -56,27 +72,46 @@ class YogabaseSession(AuthenticationProvider):
             request.headers.try_add("Authorization", f"Bearer {await self.get_access_token()}")
 
     async def _token_request(self, http: httpx.AsyncClient, fields: dict[str, str]) -> None:
+        refresh = fields["grant_type"] == "refresh_token"
         response = await http.post(self._token_endpoint, data={"client_id": self._client_id, **fields})
         if response.status_code != 200:
-            raise _refusal(response)
+            refusal = _refusal(response)
+            if refresh and (refusal.status, refusal.code) == (400, "invalid_grant"):
+                self._end()
+            raise refusal
         try:
             body = response.json()
-            self.access_token, self._expires_at = body["access_token"], time.monotonic() + float(body["expires_in"])
-        except (ValueError, KeyError, TypeError):
+            access, kind, lifetime, renewed = body["access_token"], body["token_type"], body["expires_in"], body.get("refresh_token")
+            if not (_is_token(access) and (renewed is None or _is_token(renewed)) and isinstance(kind, str) and kind.lower() == "bearer"
+                    and type(lifetime) is int and 1 <= lifetime <= 86_400):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError):
+            if refresh:
+                self._end()  # the 200 redeemed the refresh token that was sent: never keep it to send again
             raise YogabaseAuthError("The token endpoint returned an invalid token response.", 502, "token_response_invalid") from None
-        self.refresh_token = body.get("refresh_token")
+        self.access_token, self.refresh_token, self._expires_at = access, renewed, time.monotonic() + lifetime
+
+    def _end(self) -> None:
+        self.access_token, self.refresh_token, self._expires_at = "", None, 0.0
 
 
 def _open(client: httpx.AsyncClient | None):
     return nullcontext(client) if client is not None else httpx.AsyncClient(verify=platform_ssl_context())
 
 
-async def _read(http: httpx.AsyncClient, url: str, *names: str) -> list[Any]:
+async def _read(http: httpx.AsyncClient, url: str, *names: str, lists: tuple[str, ...] = ()) -> list[Any]:
+    """The named members of the JSON object at ``url``: each a non-empty string, or for a name in ``lists`` a non-empty list of them."""
     response = await http.get(url)
     if response.status_code != 200:
         raise _refusal(response)
     try:
-        return [response.json()[name] for name in names]
+        body = response.json()
+        values = [body[name] for name in names]
+        for name, value in zip(names, values):
+            strings = value if name in lists and isinstance(value, list) else [value] if name not in lists else []
+            if not strings or not all(isinstance(item, str) and item for item in strings):
+                raise ValueError
+        return values
     except (ValueError, KeyError, TypeError):
         raise YogabaseAuthError(f"{url} did not return {', '.join(names)}.", 502, "response_invalid") from None
 
@@ -89,7 +124,7 @@ async def _discover(http: httpx.AsyncClient, gateway: str, publishable_key: str)
     """The bootstrap's project, client, redirect URIs and scopes, and the two endpoints the code flow calls."""
     project_id, client_id, redirect_uris, scopes, discovery = await _read(
         http, f"{gateway}/v1/client-config/{quote(publishable_key, safe='')}",
-        "projectId", "oidcPublicClientId", "oidcRedirectUris", "oidcScopes", "oidcDiscoveryEndpoint")
+        "projectId", "oidcPublicClientId", "oidcRedirectUris", "oidcScopes", "oidcDiscoveryEndpoint", lists=("oidcRedirectUris", "oidcScopes"))
     authorize_url, token_url = await _read(http, discovery, "authorization_endpoint", "token_endpoint")
     if not (authorize_url.startswith(gateway + "/") and token_url.startswith(gateway + "/")):
         raise YogabaseAuthError("The discovery document points outside the gateway.", 502, "oidc_discovery_invalid")
