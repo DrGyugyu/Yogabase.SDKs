@@ -25,6 +25,12 @@ class YogabaseAuthException implements Exception {
 
 /// A signed-in user's tokens, refreshed when about to expire. It is the Kiota authentication provider
 /// (`DefaultRequestAdapter(authProvider: session)`): the token goes to the gateway's origin and nowhere else.
+///
+/// A refresh can end the session. The gateway rotates refresh tokens with no reuse leeway, so a 200 answer has
+/// redeemed the one sent whatever its body turned out to be, and `400 invalid_grant` says the token is invalid,
+/// expired, revoked or already redeemed (RFC 6749 section 5.2). After either, [getAccessToken] throws
+/// `401 authentication_required` until the user signs in again. Any other refusal, and a refresh that is never
+/// answered, keeps the tokens. The session does not name the user.
 class YogabaseSession implements AuthenticationProvider {
   YogabaseSession._(this._gateway, this.projectId, this._clientId, this._tokenEndpoint, this._http);
 
@@ -51,26 +57,44 @@ class YogabaseSession implements AuthenticationProvider {
       await (_refreshing ??= _exchange({'grant_type': 'refresh_token', 'refresh_token': _refreshToken!})
           .whenComplete(() => _refreshing = null));
     }
+    if (_accessToken.isEmpty) throw YogabaseAuthException(401, 'authentication_required', 'This session has ended: sign in again.');
     return _accessToken;
   }
 
   Future<void> _exchange(Map<String, String> form) async {
+    final refresh = form['grant_type'] == 'refresh_token';
     final post = _http?.post ?? http.post;
     final response = await post(_tokenEndpoint, body: {'client_id': _clientId, ...form}).timeout(_timeout);
-    if (response.statusCode != 200) throw _refusal(response);
-    if (_json(response.body) case {
+    if (response.statusCode != 200) {
+      final refusal = _refusal(response);
+      if (refresh && refusal.status == 400 && refusal.code == 'invalid_grant') _end();
+      throw refusal;
+    }
+    if (_json(response) case {
       'access_token': final String token,
       'token_type': final String type,
-      'expires_in': final num seconds,
-    } && final Map<String, dynamic> body when token.isNotEmpty && type.toLowerCase() == 'bearer' && seconds > 0) {
+      'expires_in': final int seconds,
+    } && final Map<String, dynamic> body
+        when _isToken(token) && type.toLowerCase() == 'bearer' && seconds >= 1 && seconds <= 86400 &&
+            (body['refresh_token'] == null || _isToken(body['refresh_token']))) {
       _accessToken = token;
-      _refreshToken = body['refresh_token'] is String ? body['refresh_token'] as String : null;
-      _expiresAt = DateTime.now().add(Duration(seconds: seconds.toInt()));
+      _refreshToken = body['refresh_token'] as String?;
+      _expiresAt = DateTime.now().add(Duration(seconds: seconds));
     } else {
+      if (refresh) _end(); // the 200 redeemed the refresh token that was sent: never keep it to send again
       throw YogabaseAuthException(502, 'token_response_invalid', 'Yogabase returned an invalid token response.');
     }
   }
+
+  void _end() {
+    _accessToken = '';
+    _refreshToken = null;
+  }
 }
+
+// An access or refresh token as RFC 6749 appendix A writes one: printable ASCII, so a header and a form can carry it.
+final _token = RegExp(r'^[\x20-\x7e]+$');
+bool _isToken(Object? value) => value is String && _token.hasMatch(value);
 
 /// Signs in with no browser: logs in for the identity cookie, then runs the PKCE code flow with that cookie
 /// answering the authorize endpoint, whose redirect is read and never followed. [gateway] is the project
@@ -138,7 +162,7 @@ Future<YogabaseExternalSignIn> startExternalSignIn(
     final url = gateway.replace(pathSegments: ['auth', 'external', provider, 'start']);
     final answer = await _send(client, cookies, 'POST', url, {'redirectUri': redirectUri, 'codeChallenge': _s256(verifier)});
     if (answer.statusCode != 200) throw _refusal(answer);
-    if (_json(answer.body) case {'authorizationUrl': final String address, 'state': final String state} when state.isNotEmpty) {
+    if (_json(answer) case {'authorizationUrl': final String address, 'state': final String state} when state.isNotEmpty) {
       final authorization = Uri.tryParse(address);
       if (authorization != null && authorization.isScheme('https') && authorization.host.isNotEmpty) {
         return YogabaseExternalSignIn._(authorization, gateway, publishableKey, provider, registered, state, verifier, cookies, httpClient);
@@ -193,7 +217,7 @@ Future<YogabaseSession> _signIn(
     Future<Object?> read(Uri url) async {
       final response = await call('GET', url);
       if (response.statusCode != 200) throw _refusal(response);
-      return _json(response.body);
+      return _json(response);
     }
 
     YogabaseAuthException unusable(String what) => YogabaseAuthException(502, 'oidc_discovery_invalid', 'Yogabase returned $what.');
@@ -293,16 +317,17 @@ String _authorizationCode(Uri registered, Uri back, String state) {
 
 bool _sameOrigin(Uri a, Uri b) => a.scheme == b.scheme && a.host == b.host && a.port == b.port;
 
-Object? _json(String body) {
+// The body as JSON, or null when it is not JSON or not text in its declared encoding (UTF-8 for JSON).
+Object? _json(http.Response response) {
   try {
-    return jsonDecode(body);
+    return jsonDecode(response.body);
   } on FormatException {
     return null;
   }
 }
 
 YogabaseAuthException _refusal(http.Response response) {
-  final body = _json(response.body);
+  final body = _json(response);
   final problem = body is Map<String, dynamic> ? body : const <String, dynamic>{};
   final oauth = problem['error'], code = problem['code'], detail = problem['detail'] ?? problem['title'];
   final correlation = response.headers['x-correlation-id'] ?? problem['correlationId'];

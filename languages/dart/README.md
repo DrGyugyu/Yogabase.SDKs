@@ -81,7 +81,15 @@ Future<void> main() async {
 - **The session** holds the rotating tokens and the `projectId` (the bootstrap's, which the generated
   builders and the Jobs and schedules clients ask for). It refreshes them a minute before they expire,
   once however many calls are waiting, and adds the bearer only to requests for the gateway origin.
-  `getAccessToken()` returns the current token.
+  `getAccessToken()` returns the current token. It does not name the user: the gateway encrypts its
+  access tokens for itself, and this client does not read the identity token.
+- **A refresh can end the session.** The gateway rotates refresh tokens, so once it answers a refresh
+  with a 200 it has redeemed the one sent. An answer the client then refuses
+  (`502 token_response_invalid`: not JSON, no bearer access token, a lifetime that is not a whole number
+  of seconds from 1 to 86400, a token that is not printable ASCII) drops the tokens instead of keeping a
+  spent refresh token, and so does a refresh the gateway refuses as `400 invalid_grant`. After either,
+  `getAccessToken()` throws `401 authentication_required` until the user signs in again. Any other
+  refusal, and a refresh that is never answered, keeps the tokens.
 - **Generated models are not exported** by the library: import the ones you build, such as
   `InvocationRequest`, from `package:yogabase_client/src/models/`.
 - **The user must already exist.** A user signs up with an e-mail address and a password
