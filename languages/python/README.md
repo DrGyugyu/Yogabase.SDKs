@@ -513,6 +513,12 @@ package's code had not changed since 2026-10-08; regenerating its tree with the 
 nothing. The toolchains are recorded in
 [`docs/CLOUD_ENVIRONMENT.md`](../../docs/CLOUD_ENVIRONMENT.md).
 
+Run on 2026-11-25 on macOS arm64, on CPython 3.13.12 and 3.12.13, each in an environment made from the
+locks with `--require-hashes`, from source under `-X dev` with `ResourceWarning` as an error: 123 tests,
+122 passed and the live smoke test skipped, on both (the 118 and five for what a refused refresh and an
+unusable answer do to the session). `python -m build --no-isolation` built the sdist and wheel on 3.13.12;
+they were not installed or tested. The package is frozen; only `sign_in.py` and its tests changed.
+
 ## Licence
 
 Apache-2.0; see [LICENSE.md](LICENSE.md).

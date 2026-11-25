@@ -444,6 +444,11 @@ On 2026-10-20 Dart 3.13.5 from the Linux x64 archive (SHA-256 checked against it
 five programs (all `PASS`); the smoke program printed SKIPPED. Regenerating the tree with the pinned Kiota
 changed nothing.
 
+On 2026-11-25, on macOS arm64 with Dart 3.13.5, `dart pub get --enforce-lockfile` (lockfile unchanged),
+`dart analyze --fatal-infos --fatal-warnings` (no issues) and the five programs (all `PASS`) ran again; the
+smoke program printed SKIPPED. The package is frozen; only `yogabase_sign_in.dart` and its test program
+changed, to end the session on a refused refresh.
+
 ## Licence
 
 Apache License, Version 2.0 ([`LICENSE.md`](LICENSE.md)). Copyright 2026 Yogabase.

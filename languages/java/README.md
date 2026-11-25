@@ -42,7 +42,10 @@ Each prints a `PASS` line (with its check count where it counts) or exits with a
 naming the failed check. On 2026-10-20, on Linux with JDK 21.0.12.1 and Maven 3.9.11 (see
 [`docs/CLOUD_ENVIRONMENT.md`](../../docs/CLOUD_ENVIRONMENT.md)), `mvn test-compile` and `mvn package`
 were clean and all six passed: storage key, generated surface (26 checks), Delivery, Jobs (336),
-Schedules (1988) and sign-in (120).
+Schedules (1988) and sign-in (120). On 2026-11-25, on macOS arm64 with JDK 21.0.10, the sources and
+the check programs were compiled with `javac --release 17` against the same Kiota 1.9.3 jars (that machine
+has no Maven, so the two `mvn` commands above did not run) and all six passed, sign-in now with 160 checks:
+the package is frozen, and only `YogabaseSession`, `YogabaseSignIn` and their check program changed.
 
 ## Signing in
 
