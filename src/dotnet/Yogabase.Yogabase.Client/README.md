@@ -87,7 +87,9 @@ the authorize step answers `interactive_login_required`.
   `_PASSWORD` (an existing, confirmed user without MFA), `_FUNCTION_ID` and `_FUNCTION_VERSION` are set;
   `_TOPIC` adds the realtime step, and `_CA_FILE` names a PEM certificate to trust when the gateway's own is not
   one the operating system knows (that run used it). It passed on 2026-10-10 against a local installation (the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function) and on 2026-10-12 through the public gateway name of a standing installation, with a fresh throwaway user. The realtime step did not run in either. Since 2026-11-17 it also checks that the
-  session names the user; that check has not run against an installation yet.
+  session names the user; that check has not run against an installation yet, so the identity-token checks above
+  have so far met only this suite's own tokens. Its command, from the repository root after a Release build:
+  `dotnet test --project tests/dotnet/Yogabase.Yogabase.Client.Tests -c Release --no-restore --no-build --filter-class Yogabase.Tests.LiveSmokeTests`.
 
 ## Signing in with a provider
 
@@ -201,7 +203,10 @@ the hosted service's canonical id (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`); `Custo
 gateway checks it again. A refusal surfaces as `YogabaseApiException` with the gateway's own code:
 `server_none_available`, `server_contended`, `server_not_found`, `server_address_not_observed`,
 `server_stop_not_available`, `server_request_invalid`, `server_authentication_required` or
-`server_unavailable`. The bootstrap document carries no capability identifier for this surface, so
+`server_unavailable`. The gateway relays each call to the Control Plane the moment it is queued (since
+2026-11-17; before, a call waited about five seconds). `server_unavailable` may be retried: it is what a call
+gets when the Control Plane does not answer within 20 seconds (`504`, a status the mirrored contract does not
+declare yet) or when too many calls are already waiting (`429`). The bootstrap document carries no capability identifier for this surface, so
 the client does not pretend to know whether an installation enables it — an installation without it
 answers the gateway's own refusal.
 

@@ -93,7 +93,7 @@ one, and this client does not read the identity token (the .NET client's `Subjec
 - **A live check.** `tests/liveSmoke.test.mjs` signs in, invokes a function and puts and gets an object. It is
   skipped unless `YOGABASE_SMOKE_GATEWAY`, `YOGABASE_SMOKE_PUBLISHABLE_KEY`, `YOGABASE_SMOKE_EMAIL`,
   `YOGABASE_SMOKE_PASSWORD` (an existing, confirmed user without MFA), `YOGABASE_SMOKE_FUNCTION_ID` and
-  `YOGABASE_SMOKE_FUNCTION_VERSION` are set. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Node trusted that address's certificate through `NODE_EXTRA_CA_CERTS`.
+  `YOGABASE_SMOKE_FUNCTION_VERSION` are set. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Node trusted that address's certificate through `NODE_EXTRA_CA_CERTS`. Its command, from this folder: `npm run build && node --test tests/liveSmoke.test.mjs` (`npm test` runs it too, with the rest).
 
 ## Signing in with a provider
 
@@ -151,11 +151,15 @@ Two other surfaces were added when the Data API was withdrawn:
   and `POST /v1/servers/{serverId}/stop` on the application gateway, authenticated with the
   signed-in player's access token. They are part of the mirrored application contract, so this
   client carries them as generated code: `yogabase.v1.servers` (`start.post(body)`, `get()`, `byServerId(id).get()`, `byServerId(id).stop.post()`). The list answers a bare array; a `GameServer` is
-  `serverId`, `state` and `networkPorts[{name, internalPort, externalPort, protocol, host}]`; a
+  `serverId`, `state`, `networkPorts[{name, internalPort, externalPort, protocol, host}]` and, since the
+  regeneration of 2026-11-01, an optional `address` (the same host; omitted when no member has observed one); a
   refusal is an RFC 7807 problem whose `code` is one of `server_request_invalid`,
   `server_authentication_required`, `server_none_available`, `server_contended`,
   `server_not_found`, `server_address_not_observed`, `server_stop_not_available` or
-  `server_unavailable`. An instance listed with empty `networkPorts` has no observed address yet;
+  `server_unavailable`. `server_unavailable` may be retried: it is what a call gets when the Control Plane
+  does not answer within 20 seconds (`504`, a status the mirrored contract does not declare yet, so the
+  generated client throws Kiota's `DefaultApiError` with the status for it rather than a decoded problem) or when too many calls are
+  already waiting (`429`). An instance listed with empty `networkPorts` has no observed address yet;
   do not connect to it. The start request names the hosted service by its canonical id
   (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`) and may carry at most 32 `customData` entries, 64-byte
   keys, 1024-byte values, 4 KiB as canonical JSON.

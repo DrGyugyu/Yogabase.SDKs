@@ -118,7 +118,7 @@ asyncio.run(main())
   object. It is skipped unless `YOGABASE_SMOKE_GATEWAY`, `YOGABASE_SMOKE_PUBLISHABLE_KEY`,
   `YOGABASE_SMOKE_EMAIL`, `YOGABASE_SMOKE_PASSWORD` (an existing, confirmed user without MFA),
   `YOGABASE_SMOKE_FUNCTION_ID` and `YOGABASE_SMOKE_FUNCTION_VERSION` (a deployed stateless function that
-  accepts `{}`) are all set. The requests it builds were checked against a fake gateway. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Python trusted that address's certificate through `SSL_CERT_FILE`.
+  accepts `{}`) are all set. The requests it builds were checked against a fake gateway. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Python trusted that address's certificate through `SSL_CERT_FILE`. Its command, from this folder: `PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p "test_live*.py"`; from the repository root it is `PYTHONPATH=languages/python/src languages/python/.venv/bin/python -m unittest discover -s languages/python/tests -p "test_live*.py"`, because discovery started in the root with only the pattern finds no test.
 
 ## Signing in with a provider
 
@@ -428,7 +428,7 @@ which no locked dependency here allows.
 
 ```text
 cd languages/python
-python3 -m venv .venv
+python3.13 -m venv .venv    # or python3.12: the locks resolve for those two only
 .venv/bin/python -m pip install --require-hashes -r requirements.lock -r build-requirements.lock
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests
 .venv/bin/python -m build --no-isolation
