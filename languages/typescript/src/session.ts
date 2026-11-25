@@ -43,6 +43,8 @@ const base64Url = (bytes: Uint8Array) => toBase64(bytes).replaceAll("+", "-").re
 const random = (count: number) => base64Url(crypto.getRandomValues(new Uint8Array(count)));
 const s256 = async (verifier: string) => base64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
 type Call = (url: string, init?: RequestInit) => Promise<Response>;
+// An access or refresh token as RFC 6749 appendix A writes one: printable ASCII, so it is safe in a header and a form.
+const isToken = (value: unknown): value is string => typeof value === "string" && /^[\x20-\x7e]+$/.test(value);
 
 // What a browser came back with, held to the redirect URI it was sent to and the state sent: its code, or a refusal.
 function readRedirect(expected: URL, back: URL, state: string): string {
@@ -194,32 +196,51 @@ export class YogabaseSession implements AuthenticationProvider {
     // The code flow with the identity cookie standing in for the browser; `identify` makes the gateway set the cookie.
     private async signIn(cookies: Map<string, string>, identify: (call: Call) => Promise<void>): Promise<void> {
         const call = this.withCookies(cookies);
-        const read = async (url: string): Promise<Record<string, any>> => {
+        const unusable = (what: string) => refused(502, "oidc_discovery_invalid", `Yogabase returned ${what}.`);
+        // A JSON object, or a refusal: an answer that is not one is the gateway's fault, never an internal error.
+        const read = async (url: string, name: string): Promise<Record<string, any>> => {
             const response = await call(url);
             if (!response.ok) {
                 throw new YogabaseAuthError(await readProblem(response));
             }
-            return await response.json();
+            const answer = await response.json().catch(() => undefined);
+            if (answer === null || typeof answer !== "object" || Array.isArray(answer)) {
+                throw unusable(`a ${name} that is not a JSON object`);
+            }
+            return answer;
         };
         const need = (value: unknown, name: string) => {
             if (typeof value !== "string" || !value) {
-                throw refused(502, "oidc_discovery_invalid", `Yogabase returned no ${name}.`);
+                throw unusable(`no ${name}`);
             }
             return value;
         };
+        const address = (value: unknown, name: string) => {
+            const text = need(value, name);
+            if (!URL.canParse(text)) {
+                throw unusable(`a ${name} that is not a URL`);
+            }
+            return new URL(text);
+        };
         // The identity cookie goes to the endpoints the gateway names, so they must be the gateway's own.
         const own = (url: unknown, name: string) => {
-            if (new URL(need(url, name)).origin !== this.gatewayHost) {
+            if (address(url, name).origin !== this.gatewayHost) {
                 throw refused(502, "oidc_discovery_invalid", `Yogabase named ${name} on another origin.`);
             }
             return url as string;
         };
+        const list = (value: unknown, name: string): unknown[] => {
+            if (!Array.isArray(value)) {
+                throw unusable(`no ${name}`);
+            }
+            return value;
+        };
 
-        const config = await read(`${this.gatewayHost}/v1/client-config/${encodeURIComponent(this.publishableKey)}`);
+        const config = await read(`${this.gatewayHost}/v1/client-config/${encodeURIComponent(this.publishableKey)}`, "client configuration");
         const clientId = need(config.oidcPublicClientId, "oidcPublicClientId");
-        const redirect = new URL(need(config.oidcRedirectUris?.[0], "oidcRedirectUris"));
-        const scope = need(config.oidcScopes?.join?.(" "), "oidcScopes");
-        const discovery = await read(own(config.oidcDiscoveryEndpoint, "oidcDiscoveryEndpoint"));
+        const redirect = address(list(config.oidcRedirectUris, "oidcRedirectUris")[0], "oidcRedirectUris");
+        const scope = need(list(config.oidcScopes, "oidcScopes").join(" "), "oidcScopes");
+        const discovery = await read(own(config.oidcDiscoveryEndpoint, "oidcDiscoveryEndpoint"), "discovery document");
         const authorizeEndpoint = own(discovery.authorization_endpoint, "authorization_endpoint");
         const tokenEndpoint = own(discovery.token_endpoint, "token_endpoint");
 
@@ -267,21 +288,36 @@ export class YogabaseSession implements AuthenticationProvider {
         return this.fetcher(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) });
     }
 
+    // One token request. A refresh that leaves the refresh token it sent unusable ends the session: the gateway
+    // rotates refresh tokens with no reuse leeway, so a 2xx answer has redeemed the one sent whatever its body turned
+    // out to be, and presenting it again would revoke the whole grant; and `400 invalid_grant` says the token is
+    // invalid, expired, revoked or already redeemed (RFC 6749 section 5.2). Any other refusal, and a refresh that is
+    // never answered, keeps the tokens. A refused sign-in leaves the tokens already held alone.
     private async exchange(form: Record<string, string>): Promise<void> {
+        const refresh = form.grant_type === "refresh_token";
         const response = await this.send(this.oidc!.tokenEndpoint, { method: "POST", body: new URLSearchParams(form) });
         if (!response.ok) {
             const refusal = await readProblem(response);
             const oauth = refusal.problem?.error;
-            throw new YogabaseAuthError({ ...refusal, code: typeof oauth === "string" ? oauth : refusal.code });
+            const code = typeof oauth === "string" ? oauth : refusal.code;
+            if (refresh && response.status === 400 && code === "invalid_grant") {
+                this.tokens = undefined;
+            }
+            throw new YogabaseAuthError({ ...refusal, code });
         }
-        const token = await response.json() as Record<string, any>;
-        if (typeof token.access_token !== "string" || !token.access_token || String(token.token_type).toLowerCase() !== "bearer" || !(token.expires_in > 0)) {
+        const token = await response.json().catch(() => undefined) as Record<string, unknown> | null | undefined;
+        const accessToken = token?.access_token;
+        const refreshToken = token?.refresh_token ?? undefined;
+        const tokenType = token?.token_type;
+        const expiresIn = token?.expires_in;
+        if (!isToken(accessToken) || (refreshToken !== undefined && !isToken(refreshToken))
+            || typeof tokenType !== "string" || tokenType.toLowerCase() !== "bearer"
+            || typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 86_400) {
+            if (refresh) {
+                this.tokens = undefined;
+            }
             throw refused(502, "token_response_invalid", "Yogabase returned an invalid token response.");
         }
-        this.tokens = {
-            accessToken: token.access_token,
-            refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : undefined,
-            expiresAt: Date.now() + token.expires_in * 1000,
-        };
+        this.tokens = { accessToken, refreshToken, expiresAt: Date.now() + expiresIn * 1000 };
     }
 }

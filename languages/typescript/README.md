@@ -57,9 +57,18 @@ console.log(result?.outcome);                          // 4: Completed
 `signInWithPassword` needs no browser: it logs in for the identity cookie, then runs the OIDC authorization-code
 flow with PKCE using that cookie, with the first redirect URI the bootstrap registers, and never follows the
 redirect. The tokens stay in memory (they are gone when the process ends) and `session.accessToken()` refreshes
-them a minute before they expire; a refresh token that no longer works is an `invalid_grant`. Besides
-authenticating the generated client, `session.accessToken` is the `accessToken` of the Jobs and Schedules
-clients below.
+them a minute before they expire. Besides authenticating the generated client, `session.accessToken` is the
+`accessToken` of the Jobs and Schedules clients below.
+
+A refresh can end the session. The gateway rotates refresh tokens, so once it answers a refresh with a 2xx it has
+redeemed the one sent; an answer the client then refuses (`502 token_response_invalid`: not JSON, no bearer
+access token, a lifetime outside one second to a day, a token that is not printable ASCII) drops the tokens
+instead of keeping a spent refresh token, and so does a refresh the gateway refuses as `400 invalid_grant` (the
+refresh token is invalid, expired, revoked or already redeemed). After either, `accessToken()` throws
+`401 authentication_required` until the user signs in again. Any other refusal, and a refresh the gateway never
+answers, keeps the tokens, and a refused sign-in leaves the tokens the session already holds alone. The session
+does not name the user: the gateway encrypts its access tokens for itself, so there is no user id to read from
+one, and this client does not read the identity token (the .NET client's `Subject` does).
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`yogabase.auth.signup.post({ email, password })`) and must follow the link in the confirmation
@@ -77,7 +86,10 @@ clients below.
   An account with MFA throws `202 mfa_required`; call again with the authenticator code,
   `signInWithPassword(email, password, code)`. An authorize answer that is not this call's (another state or
   redirect URI, no code, or an `error`) is `authorization_response_invalid`, `authorization_redirect_mismatch` or
-  the `error` itself, and no token is requested after it.
+  the `error` itself, and no token is requested after it. A client configuration, discovery document or token
+  answer that is not what its route promises (not JSON, not an object, a member missing or of the wrong type, an
+  address that is not a URL) is a `502` `YogabaseAuthError` too (`oidc_discovery_invalid`,
+  `token_response_invalid`), never a `SyntaxError` or `TypeError`.
 - **A live check.** `tests/liveSmoke.test.mjs` signs in, invokes a function and puts and gets an object. It is
   skipped unless `YOGABASE_SMOKE_GATEWAY`, `YOGABASE_SMOKE_PUBLISHABLE_KEY`, `YOGABASE_SMOKE_EMAIL`,
   `YOGABASE_SMOKE_PASSWORD` (an existing, confirmed user without MFA), `YOGABASE_SMOKE_FUNCTION_ID` and
