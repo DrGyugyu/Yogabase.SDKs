@@ -72,7 +72,10 @@ one, and this client does not read the identity token (the .NET client's `Subjec
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`yogabase.auth.signup.post({ email, password })`) and must follow the link in the confirmation
-  e-mail (`yogabase.auth.email.confirm`) before signing in. A project's gateway runs with open sign-up and nothing in
+  e-mail (`yogabase.auth.email.confirm`) before signing in. The link lasts 30 minutes and only sign-up sends one; a
+  user whose link lapsed confirms the address by completing a password reset instead
+  (`yogabase.auth.password.reset.request`, then `yogabase.auth.password.reset.complete` with the token of the
+  reset link, which also lasts 30 minutes and reaches the same mailbox). A project's gateway runs with open sign-up and nothing in
   the product creates an invitation, so `invitationToken` is not needed: only an invite-only mode that no
   installation setting selects reads it (`403 invitation_required`). On an installation with no e-mail transport
   configured, sign-up is a `503 authentication_email_unavailable`; a self-hosted installation can instead set

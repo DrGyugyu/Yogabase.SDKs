@@ -58,7 +58,10 @@ the authorize step answers `interactive_login_required`.
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`Auth.SignUpAsync(email, password)`) and must confirm the address (`Auth.ConfirmEmailAsync`
-  completes the link in the confirmation e-mail) before signing in. A project's gateway runs with open sign-up and
+  completes the link in the confirmation e-mail) before signing in. The link lasts 30 minutes and only sign-up
+  sends one; a user whose link lapsed confirms the address by completing a password reset instead
+  (`Auth.RequestPasswordResetAsync`, then `Auth.CompletePasswordResetAsync` with the token of the reset link, which
+  also lasts 30 minutes and reaches the same mailbox). A project's gateway runs with open sign-up and
   nothing in the product creates an invitation, so `invitationToken` is not needed: only an invite-only mode that
   no installation setting selects reads it (`403 invitation_required`). On an installation with no e-mail transport
   configured, sign-up is a `503 authentication_email_unavailable`; a self-hosted installation can instead set
