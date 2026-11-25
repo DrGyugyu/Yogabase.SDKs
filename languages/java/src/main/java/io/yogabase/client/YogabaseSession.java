@@ -17,6 +17,12 @@ import java.util.UUID;
  * application client: wrap it with {@link #authenticationProvider()} for an {@code OkHttpRequestAdapter}, and the
  * bearer goes to the gateway origin the user signed in at and to no other. The access token is refreshed with the
  * rotating refresh token when it expires within a minute, once for concurrent callers.
+ *
+ * <p>A refresh can end the session. The gateway rotates refresh tokens with no reuse leeway, so a 200 answer has
+ * redeemed the one sent whatever its body turned out to be, and {@code 400 invalid_grant} says the token is invalid,
+ * expired, revoked or already redeemed. After either, {@link #accessToken()} throws
+ * {@code 401 authentication_required} until the user signs in again. Any other refusal, and a refresh that is never
+ * answered, keeps the tokens. The session does not name the user.
  */
 public final class YogabaseSession implements AccessTokenProvider {
     private static final Duration REFRESH_MARGIN = Duration.ofSeconds(60);
@@ -60,15 +66,28 @@ public final class YogabaseSession implements AccessTokenProvider {
         return projectId;
     }
 
-    /** The access token, refreshed first when it expires within a minute and a refresh token is held. */
+    /**
+     * The access token, refreshed first when it expires within a minute and a refresh token is held.
+     *
+     * @throws YogabaseAuthException {@code 401 authentication_required} once a refresh has ended the session
+     */
     public synchronized String accessToken() {
         if (refreshToken != null && clock.instant().isAfter(expiresAt.minus(REFRESH_MARGIN))) {
             apply(YogabaseSignIn.exchange(transport, tokenEndpoint, Map.of(
                 "grant_type", "refresh_token",
                 "client_id", clientId,
-                "refresh_token", refreshToken)));
+                "refresh_token", refreshToken), this::end));
+        }
+        if (accessToken == null) {
+            throw new YogabaseAuthException("This session has ended: sign in again.", 401, YogabaseStatusErrorCodes.AUTHENTICATION_REQUIRED, null);
         }
         return accessToken;
+    }
+
+    // The refresh token just sent can never be used again: drop both tokens instead of keeping it to send again.
+    private void end() {
+        accessToken = null;
+        refreshToken = null;
     }
 
     /** Whether a refresh token is held, so the session outlives its access token. */

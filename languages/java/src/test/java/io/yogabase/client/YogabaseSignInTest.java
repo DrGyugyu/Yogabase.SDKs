@@ -58,6 +58,9 @@ public final class YogabaseSignInTest {
         anExternalSignInWithMfaDoesNotSendTheSpentCodeAgain();
         anExternalStartThatIsNotAnHttpsAddressAndAStateIsRefused();
         badArgumentsAndAnUnfitHttpClientAreRefused();
+        anUnusableTokenAnswerIsRefusedByNameOnSignIn();
+        aRefreshAnswerTheClientRefusesEndsTheSessionAndItsSpentTokenIsNotSentAgain();
+        aRefreshRefusedAsInvalidGrantEndsTheSessionAndAnyOtherRefusalKeepsIt();
         System.out.println("java sign-in tests: PASS (" + checks + " checks)");
     }
 
@@ -209,6 +212,108 @@ public final class YogabaseSignInTest {
         }
     }
 
+    private static final String TOKENS = "{\"access_token\":\"access-9\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"refresh-9\"}";
+
+    /**
+     * Answers that claim success but are not a usable token response: not JSON, JSON that is not an object, a member of
+     * the wrong type, a lifetime that is not a whole number of seconds from 1 to a day, and a token that is not printable
+     * ASCII (RFC 6749 appendix A.12), here an escaped lone surrogate no header or form could carry.
+     */
+    private static Map<String, String> unusableTokenAnswers() {
+        final Map<String, String> answers = new java.util.LinkedHashMap<>();
+        answers.put("not JSON", "<html>bad gateway</html>");
+        answers.put("empty", "");
+        answers.put("null", "null");
+        answers.put("an array", "[]");
+        answers.put("a string", "\"access-9\"");
+        answers.put("no access token", "{\"token_type\":\"Bearer\",\"expires_in\":3600}");
+        answers.put("a numeric access token", TOKENS.replace("\"access-9\"", "42"));
+        answers.put("a lone surrogate in the access token", TOKENS.replace("access-9", "\\ud800"));
+        answers.put("a lone surrogate in the refresh token", TOKENS.replace("refresh-9", "\\ud800"));
+        answers.put("a numeric refresh token", TOKENS.replace("\"refresh-9\"", "7"));
+        answers.put("a numeric token type", TOKENS.replace("\"Bearer\"", "1"));
+        answers.put("a lifetime as text", TOKENS.replace("3600", "\"3600\""));
+        answers.put("a lifetime of zero", TOKENS.replace("3600", "0"));
+        answers.put("a negative lifetime", TOKENS.replace("3600", "-5"));
+        answers.put("a lifetime beyond a day", TOKENS.replace("3600", "86401"));
+        answers.put("a lifetime that is no number of seconds", TOKENS.replace("3600", "0.5"));
+        answers.put("an unbounded lifetime", TOKENS.replace("3600", "1e999"));
+        return answers;
+    }
+
+    private static void anUnusableTokenAnswerIsRefusedByNameOnSignIn() throws Exception {
+        for (final Map.Entry<String, String> answer : unusableTokenAnswers().entrySet()) {
+            try (FakeGateway gateway = FakeGateway.start()) {
+                gateway.tokenAnswer = answer.getValue();
+                final String outcome = outcome(() -> YogabaseSignIn.signInWithPassword(gateway.origin(), KEY, "u@example.test", "pw", loopback()));
+                check(outcome.equals("502 token_response_invalid"), "a token answer that is " + answer.getKey() + ": " + outcome);
+            }
+        }
+    }
+
+    // The gateway rotates refresh tokens with no reuse leeway: a 200 answer has redeemed the one sent, whatever its body.
+    private static void aRefreshAnswerTheClientRefusesEndsTheSessionAndItsSpentTokenIsNotSentAgain() throws Exception {
+        for (final Map.Entry<String, String> answer : unusableTokenAnswers().entrySet()) {
+            try (FakeGateway gateway = FakeGateway.start()) {
+                final YogabaseSession session = dueForRefresh(gateway);
+                gateway.refreshAnswer = answer.getValue();
+                final String first = outcome(session::accessToken);
+                final String second = outcome(session::accessToken);
+                final String third = outcome(() -> session.getAuthorizationToken(gateway.origin().resolve("/v1/servers"), Map.of()));
+                final String seen = first + ", " + second + ", " + third + ", " + session.canRefresh() + ", " + gateway.refreshTokens();
+                check(seen.equals("502 token_response_invalid, 401 authentication_required, 401 authentication_required, false, [refresh-1]"),
+                    "a refresh answer that is " + answer.getKey() + ": " + seen);
+            }
+        }
+    }
+
+    private static void aRefreshRefusedAsInvalidGrantEndsTheSessionAndAnyOtherRefusalKeepsIt() throws Exception {
+        try (FakeGateway gateway = FakeGateway.start()) {
+            final YogabaseSession session = dueForRefresh(gateway);
+            gateway.refreshStatus = 400;
+            gateway.refreshAnswer = "{\"error\":\"invalid_grant\",\"error_description\":\"The refresh token is no longer valid.\"}";
+            final String seen = outcome(session::accessToken) + ", " + outcome(session::accessToken) + ", " + session.canRefresh() + ", " + gateway.refreshTokens();
+            check(seen.equals("400 invalid_grant, 401 authentication_required, false, [refresh-1]"), "invalid_grant: " + seen);
+        }
+        final String[][] kept = {
+            {"400", "{\"error\":\"invalid_request\"}", "invalid_request"},
+            {"400", "{\"error\":42}", "request_failed"},
+            {"401", "{\"error\":\"invalid_grant\"}", "invalid_grant"},
+            {"500", "{\"error\":\"invalid_grant\"}", "invalid_grant"},
+            {"503", "{}", "request_failed"},
+        };
+        for (final String[] refusal : kept) {
+            try (FakeGateway gateway = FakeGateway.start()) {
+                final YogabaseSession session = dueForRefresh(gateway);
+                gateway.refreshStatus = Integer.parseInt(refusal[0]);
+                gateway.refreshAnswer = refusal[1];
+                final String refused = outcome(session::accessToken);
+                gateway.refreshAnswer = null;
+                final String seen = refused + ", " + outcome(session::accessToken) + ", " + gateway.refreshTokens();
+                check(seen.equals(refusal[0] + " " + refusal[2] + ", returned access-2, [refresh-1, refresh-1]"), "a " + refusal[0] + " " + refusal[2] + " refresh keeps the session: " + seen);
+            }
+        }
+    }
+
+    // A signed-in session whose access token is within a minute of its expiry, so the next accessToken() refreshes.
+    private static YogabaseSession dueForRefresh(FakeGateway gateway) {
+        final MovableClock clock = new MovableClock(Instant.parse("2026-10-20T00:00:00Z"));
+        final YogabaseSession session = YogabaseSignIn.signInWithPassword(gateway.origin(), KEY, "u@example.test", "pw", loopback().clock(clock));
+        clock.advance(Duration.ofSeconds(3600 - 59));
+        return session;
+    }
+
+    // What the call was refused with, as "status code", or what it returned or threw instead.
+    private static String outcome(Call call) {
+        try {
+            return "returned " + call.run();
+        } catch (YogabaseAuthException refused) {
+            return refused.status() + " " + refused.code();
+        } catch (Exception | Error other) {
+            return "threw " + other.getClass().getSimpleName();
+        }
+    }
+
     private static void theGatewayMustBeHttpsUnlessLoopbackIsAllowed() {
         expectArgument(() -> YogabaseSignIn.signInWithPassword(URI.create("http://127.0.0.1:1"), KEY, "u", "p"), "plain http needs the loopback option");
         expectArgument(() -> YogabaseSignIn.signInWithPassword(URI.create("http://example.test"), KEY, "u", "p", loopback()), "plain http to another host is refused");
@@ -311,6 +416,9 @@ public final class YogabaseSignInTest {
         String foreignField = "";
         String tokenFault = "";
         String startFault = "";
+        String tokenAnswer;       // when set, the body of the 200 that answers the code exchange
+        String refreshAnswer;     // when set, the body that answers a refresh grant, with refreshStatus
+        int refreshStatus = 200;
 
         private FakeGateway(HttpServer server) {
             this.server = server;
@@ -337,6 +445,12 @@ public final class YogabaseSignInTest {
 
         int count(String path) {
             return (int) paths().stream().filter(path::equals).count();
+        }
+
+        /** The refresh token each refresh grant carried, in order. */
+        List<String> refreshTokens() {
+            return bodies("POST /connect/token").stream().map(YogabaseSignInTest::parseQuery)
+                .filter(form -> "refresh_token".equals(form.get("grant_type"))).map(form -> form.get("refresh_token")).toList();
         }
 
         private String[] last(String path) {
@@ -487,6 +601,15 @@ public final class YogabaseSignInTest {
             if (form.get("grant_type").equals("authorization_code")
                 && !YogabaseSignIn.s256(form.get("code_verifier")).equals(challenge.get())) {
                 json(exchange, 400, "{\"error\":\"invalid_grant\"}");
+                return;
+            }
+            final boolean refresh = form.get("grant_type").equals("refresh_token");
+            if (refresh && refreshAnswer != null) {
+                json(exchange, refreshStatus, refreshAnswer);
+                return;
+            }
+            if (!refresh && tokenAnswer != null) {
+                json(exchange, 200, tokenAnswer);
                 return;
             }
             tokens++;

@@ -74,7 +74,16 @@ and `authorization_redirect_mismatch` (a redirect with another state or address)
 
 The session sends its bearer to the gateway origin the user signed in at and to no other, and
 refreshes the access token with the rotating refresh token within a minute of its expiry, once for
-concurrent callers. It keeps the tokens in memory only.
+concurrent callers. It keeps the tokens in memory only. It does not name the user: the gateway
+encrypts its access tokens for itself, and this client does not read the identity token.
+
+A refresh can end the session. The gateway rotates refresh tokens, so once it answers a refresh with a
+200 it has redeemed the one sent. An answer the client then refuses (`502 token_response_invalid`: not
+a JSON object, no bearer access token, a lifetime that is not a whole number of seconds from 1 to
+86400, a token that is not printable ASCII) drops the tokens instead of keeping a spent refresh token,
+and so does a refresh the gateway refuses as `400 invalid_grant`. After either, `accessToken()` throws
+`401 authentication_required` and `canRefresh()` is false until the user signs in again. Any other
+refusal, and a refresh that is never answered, keeps the tokens.
 
 ### Signing in with a provider
 

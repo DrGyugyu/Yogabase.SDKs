@@ -50,6 +50,8 @@ public final class YogabaseSignIn {
     static final int MAXIMUM_DOCUMENT_BYTES = 1_048_576;
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
     private static final Pattern PROVIDER = Pattern.compile("[a-z0-9._-]{1,64}");
+    private static final Pattern TOKEN = Pattern.compile("[\\x20-\\x7e]+");
+    private static final Pattern LIFETIME = Pattern.compile("[0-9]{1,5}");
     private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]", "::1");
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -321,37 +323,62 @@ public final class YogabaseSignIn {
         exchange.put("code", code);
         exchange.put("redirect_uri", found.redirectUri().toString());
         exchange.put("code_verifier", verifier);
-        final TokenSet tokens = exchange(transport, found.tokenEndpoint(), exchange);
+        final TokenSet tokens = exchange(transport, found.tokenEndpoint(), exchange, () -> { });
         return new YogabaseSession(gateway, found.projectId(), found.clientId(), found.tokenEndpoint(), transport, clock, tokens);
     }
 
-    /** One token request; also the session's refresh. */
-    static TokenSet exchange(Transport transport, URI tokenEndpoint, Map<String, String> fields) {
+    /**
+     * One token request; also the session's refresh. {@code spent} runs before a refusal that leaves the refresh token
+     * the request carried unusable: a 200 answer has redeemed it whatever its body turned out to be (the gateway
+     * rotates refresh tokens with no reuse leeway, and presenting a redeemed one again revokes the whole grant), and
+     * {@code 400 invalid_grant} says it is invalid, expired, revoked or already redeemed (RFC 6749 section 5.2).
+     */
+    static TokenSet exchange(Transport transport, URI tokenEndpoint, Map<String, String> fields, Runnable spent) {
         final Response response = transport.send("POST", tokenEndpoint, new Body("application/x-www-form-urlencoded", form(fields).getBytes(StandardCharsets.US_ASCII)));
         if (response.status() != 200) {
-            throw refusal(response);
+            final YogabaseAuthException refusal = refusal(response);
+            if (refusal.status() == 400 && "invalid_grant".equals(refusal.code()) && "refresh_token".equals(fields.get("grant_type"))) {
+                spent.run();
+            }
+            throw refusal;
         }
+        final TokenSet tokens = readTokens(response);
+        if (tokens == null) {
+            spent.run();
+            throw tokenInvalid();
+        }
+        return tokens;
+    }
+
+    // A 200 token answer as the tokens it carries, or null when it is not a usable token response: a bearer access
+    // token and, when one is given, a refresh token, both printable ASCII (RFC 6749 appendix A), and a lifetime that
+    // is a whole number of seconds from 1 to a day.
+    private static TokenSet readTokens(Response response) {
         final JsonObject token;
         try {
             token = object(response);
         } catch (YogabaseAuthException exception) {
-            throw tokenInvalid();
+            return null;
         }
         final String accessToken = string(token, "access_token");
         final String tokenType = string(token, "token_type");
         final JsonElement expiresIn = token.get("expires_in");
+        final JsonElement renewed = token.get("refresh_token");
+        final String refreshToken = renewed == null || renewed.isJsonNull() ? "" : isString(renewed) ? renewed.getAsString() : null;
         if (accessToken == null
-            || accessToken.isEmpty()
+            || !TOKEN.matcher(accessToken).matches()
+            || refreshToken == null
+            || !refreshToken.isEmpty() && !TOKEN.matcher(refreshToken).matches()
             || tokenType == null
             || !tokenType.equalsIgnoreCase("bearer")
             || expiresIn == null
             || !expiresIn.isJsonPrimitive()
             || !expiresIn.getAsJsonPrimitive().isNumber()
-            || expiresIn.getAsDouble() <= 0) {
-            throw tokenInvalid();
+            || !LIFETIME.matcher(expiresIn.getAsString()).matches()) {
+            return null;
         }
-        final String refreshToken = string(token, "refresh_token");
-        return new TokenSet(accessToken, refreshToken == null || refreshToken.isEmpty() ? null : refreshToken, (long) Math.floor(expiresIn.getAsDouble()));
+        final int seconds = Integer.parseInt(expiresIn.getAsString());
+        return seconds < 1 || seconds > 86_400 ? null : new TokenSet(accessToken, refreshToken.isEmpty() ? null : refreshToken, seconds);
     }
 
     private static YogabaseAuthException tokenInvalid() {
