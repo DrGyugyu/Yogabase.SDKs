@@ -66,9 +66,31 @@ access token, a lifetime outside one second to a day, a token that is not printa
 instead of keeping a spent refresh token, and so does a refresh the gateway refuses as `400 invalid_grant` (the
 refresh token is invalid, expired, revoked or already redeemed). After either, `accessToken()` throws
 `401 authentication_required` until the user signs in again. Any other refusal, and a refresh the gateway never
-answers, keeps the tokens, and a refused sign-in leaves the tokens the session already holds alone. The session
-does not name the user: the gateway encrypts its access tokens for itself, so there is no user id to read from
-one, and this client does not read the identity token (the .NET client's `Subject` does).
+answers, keeps the tokens, and a refused sign-in leaves the tokens the session already holds alone.
+
+- **The session names the user.** `session.userId` is the `sub` of the identity token the token endpoint returns
+  for the `openid` scope (the gateway encrypts its access tokens for itself, so there is no user id to read from
+  one). The identity token is held to this client as the .NET client's `Subject` holds it: a compact JWS under an
+  asymmetric algorithm, `iss` equal to the discovery document's `issuer` exactly, this client in `aud` and as
+  `azp` when present (required with several audiences), a trimmed `sub` of at most 256 characters, and, when it
+  carries one, an `at_hash` of the access token beside it. Its signature is not verified and its times are not
+  compared with this machine's clock, so `userId` is for display and correlation, never for authorization. A token
+  that fails is `502 id_token_invalid` and nothing is kept; a sign-in answered without one leaves `userId`
+  undefined. A refresh keeps it, and a refresh whose identity token names another user is refused and ends the
+  session.
+- **Signing out ends the session at the gateway.** `await session.signOut()` sends the access token as a bearer to
+  `/auth/logout`, which revokes the session's refresh token (the user's other devices stay signed in), then drops
+  the tokens. An access token within a minute of its expiry is not sent; the refresh token is revoked at the
+  discovery document's `revocation_endpoint` (`/connect/revoke`, RFC 7009) instead, and nothing is refreshed to
+  sign out. A refusal of either step is a `YogabaseAuthError` and keeps the tokens, so it can be repeated. A gateway
+  from before 2026-11-25 advertises no revocation endpoint and revokes nothing on logout: its refresh token goes on
+  working until it lapses, though this session no longer holds it.
+- **Other things end a session.** Completing a password reset, enrolling an authenticator (on any device) and an
+  administrator's MFA reset each end every refresh token the user holds: the next refresh is `400 invalid_grant`,
+  which ends the session as above; sign in again.
+- **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
+  issued it, and a sibling environment's gateway refuses it (`401`). The session sends its token to its own
+  `gatewayHost` only.
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`yogabase.auth.signup.post({ email, password })`) and must follow the link in the confirmation
@@ -81,13 +103,19 @@ one, and this client does not read the identity token (the .NET client's `Subjec
   configured, sign-up is a `503 authentication_email_unavailable`; a self-hosted installation can instead set
   `yogabase.authenticationEmail.confirmation: disabled`, and accounts are then created already confirmed. An
   address that already has an account is a `409 account_exists`, and account data the gateway rejects a
-  `400 account_invalid`.
+  `400 account_invalid`. Sign-up shares the credential routes' attempt budget (five a minute per caller address):
+  past it, it is a `429 authentication_rate_limited` that created and mailed nothing. A reset request without an
+  address is `400 credentials_required`, and one on an installation with no e-mail transport
+  `503 authentication_email_unavailable`.
 - **A refusal is a `YogabaseAuthError`** with the gateway's `status` and `code` (and `correlationId`):
   `401 invalid_credentials` is a wrong password, an unknown account, an unconfirmed e-mail and a locked account
   alike, never told apart; `403 mfa_enrollment_required` (the project requires MFA and the account has none),
   `429 authentication_rate_limited` and `401 interactive_login_required` (the identity cookie did not come back).
   An account with MFA throws `202 mfa_required`; call again with the authenticator code,
-  `signInWithPassword(email, password, code)`. An authorize answer that is not this call's (another state or
+  `signInWithPassword(email, password, code)`, or, for a user who lost the authenticator, with one unused recovery
+  code, `signInWithRecoveryCode(email, password, recoveryCode)` (`400 recovery_code_invalid` for a used or wrong
+  one, `401 mfa_challenge_missing`, `429 authentication_rate_limited`; an account without MFA signs in without
+  spending it). A login without an address or a password is `400 credentials_required`. An authorize answer that is not this call's (another state or
   redirect URI, no code, or an `error`) is `authorization_response_invalid`, `authorization_redirect_mismatch` or
   the `error` itself, and no token is requested after it. A client configuration, discovery document or token
   answer that is not what its route promises (not JSON, not an object, a member missing or of the wrong type, an
@@ -159,13 +187,37 @@ Two other surfaces were added when the Data API was withdrawn:
   refusal is an RFC 7807 problem whose `code` is one of `server_request_invalid`,
   `server_authentication_required`, `server_none_available`, `server_contended`,
   `server_not_found`, `server_address_not_observed`, `server_stop_not_available` or
-  `server_unavailable`. `server_unavailable` may be retried: it is what a call gets when the Control Plane
-  does not answer within 20 seconds (`504`, a status the mirrored contract does not declare yet, so the
-  generated client throws Kiota's `DefaultApiError` with the status for it rather than a decoded problem) or when too many calls are
-  already waiting (`429`). An instance listed with empty `networkPorts` has no observed address yet;
-  do not connect to it. The start request names the hosted service by its canonical id
-  (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`) and may carry at most 32 `customData` entries, 64-byte
-  keys, 1024-byte values, 4 KiB as canonical JSON.
+  `server_unavailable` or `server_idempotency_conflict`. `server_unavailable` may be retried, and since the
+  regeneration of 2026-11-26 the generated client decodes it as a problem on all four calls: `429` when the
+  gateway already holds 256 waiting calls and shed this one unrelayed, `504` when the Control Plane does not
+  answer within 20 seconds (a start may still have been carried out; the gateway gives an unkeyed one back), and
+  `503` when the relay itself refused the call. `409 server_none_available` or `server_unavailable` on any call
+  means the Control Plane could not resolve the gateway to one environment, which a retry does not change. An
+  instance listed with empty `networkPorts` has no observed address yet, or has ended; do not connect to it. The
+  start request names the hosted service by its canonical id (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`) and may carry
+  at most 32 `customData` entries, 64-byte keys, 1024-byte values, 4 KiB as canonical JSON, and an optional
+  `idempotencyKey` (1 to 256 characters, no surrounding white space, no control character): the same start
+  retried under it, after a `504` too, gets the server the first one allocated; a different start under it, or
+  one after that server was released, is `409 server_idempotency_conflict` and allocates nothing. A key is
+  remembered until 24 hours after its server ended, and a gateway from before 2026-11-26 refuses a start that
+  carries one as `400 server_request_invalid`.
+
+  The list is bounded to the first 200 instances by server id and to 65536 bytes of JSON, and lists only the
+  instances the environment still has. A list cut at either bound says so in its response header
+  `X-Yogabase-List-Truncated: true`; the generated method returns the body only, so read the header through
+  Kiota's headers-inspection option:
+
+  ```ts
+  import { HeadersInspectionOptions } from "@microsoft/kiota-http-fetchlibrary";   // installed with kiota-bundle
+
+  const inspect = new HeadersInspectionOptions({ inspectResponseHeaders: true });
+  const servers = await yogabase.v1.servers.get({ options: [inspect] });
+  const truncated = inspect.getResponseHeaders().get("x-yogabase-list-truncated")?.has("true") === true;
+  ```
+
+  `byServerId(id).get()` still answers an instance the list had no room for, and one that has ended
+  (`Terminated` until 24 hours after it ended, then `server_not_found`), always with empty `networkPorts` and no
+  `address`.
 - **Builds** — `POST`/`GET` `/api/v1/projects/{p}/environments/{e}/builds[/{buildId}[/recheck]]`
   on the Control Plane, authenticated with a project-scoped `ybt_` developer token. This is a
   developer-tool surface (the Unity Editor, a CLI, CI), not a shipped-client surface. It is
@@ -188,6 +240,15 @@ const item = storageObjectForLogicalKey(
 ```
 
 This adapter is authored Yogabase code and is clearly separate from Kiota-generated files.
+
+Objects belong to the project: every signed-in user reads any key outside `users/`, and a key is create-only (a
+later write of other bytes is `409 object_conflict`). The one private place is `users/{sub}/`, which only that
+signed-in user reads and writes; `userStorageKey(session.userId!, "saves/slot-1.json")` builds such a key from the
+session's own user id, exactly as the token states it (never change its case). Any other key whose first segment is
+`users` is `403 key_outside_user_prefix`, and `users` in another case or a Unicode compatibility form (`Users`,
+fullwidth letters) `403 key_user_prefix_ambiguous`; the gateway decides both on the literal key, and the helper adds
+no isolation of its own. An upload over the project's largest object is `413 object_too_large`, with the limit in
+the problem's `limitBytes`, before its body is read.
 
 For `PUT`, pass both required contract headers through the Kiota request configuration:
 `X-Yogabase-Content-Sha256: sha256:<64 lowercase hex>` and a bounded `Idempotency-Key`. Kiota

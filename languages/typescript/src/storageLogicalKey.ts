@@ -42,6 +42,23 @@ export function storageObjectForLogicalKey(
     return objects.byKey(rawUrlPlaceholder).withUrl(rawUrl);
 }
 
+/**
+ * The key `users/{userId}/{key}` of the signed-in user's own storage, which only that user reads and writes (every
+ * other key is the project's, readable by every signed-in user). Pass the session's `userId` exactly as it is: the
+ * gateway compares it with the access token's `sub` as the token states it, and refuses another user's prefix, or
+ * this one in other capitals, as `403 key_outside_user_prefix`. `key` is the rest of the key, itself a logical key.
+ * This builds the key only; it adds no isolation of its own, and the gateway decides.
+ */
+export function userStorageKey(userId: string, key: string): string {
+    if (typeof userId !== "string" || userId.length === 0 || userId.length > 256 || userId !== userId.trim()
+        || userId.includes("/") || userId === "." || userId === "..") {
+        throw new Error("userId must be the signed-in user's id, one key segment");
+    }
+    const userKey = `users/${userId}/${key}`;
+    validateStorageLogicalKey(userKey);
+    return userKey;
+}
+
 function validateStorageLogicalKey(logicalKey: string): void {
     if (typeof logicalKey !== "string"
         || logicalKey.length < 1

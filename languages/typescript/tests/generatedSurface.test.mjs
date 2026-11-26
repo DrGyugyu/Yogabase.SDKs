@@ -109,3 +109,40 @@ test("the Data API's 413 is a data_request_too_large problem that names both lim
     );
     assert.equal(calls[0].url, "https://gateway.example.test/v1/data/notes/insert");
 });
+
+// The list's X-Yogabase-List-Truncated header (2026-11-26) is read through Kiota's own headers-inspection option, which
+// the default middleware chain honours; the generated method returns the body alone.
+test("the server list's truncation mark is readable through the headers-inspection option", async () => {
+    const { HeadersInspectionOptions } = await import("@microsoft/kiota-http-fetchlibrary");
+    let cut = true;
+    const { client } = generatedClient(() => new Response(JSON.stringify([{ serverId: "srv-01", state: "Ready", networkPorts: [] }]), {
+        status: 200,
+        headers: cut ? { "Content-Type": "application/json", "X-Yogabase-List-Truncated": "true" } : { "Content-Type": "application/json" },
+    }));
+
+    const inspect = new HeadersInspectionOptions({ inspectResponseHeaders: true });
+    const servers = await client.v1.servers.get({ options: [inspect] });
+    assert.equal(servers.length, 1);
+    assert.deepEqual([...(inspect.getResponseHeaders().get("x-yogabase-list-truncated") ?? [])], ["true"]);
+    assert.equal(inspect.getResponseHeaders().get("x-yogabase-list-truncated")?.has("true") === true, true);   // as the README reads it
+
+    cut = false;
+    const complete = new HeadersInspectionOptions({ inspectResponseHeaders: true });
+    await client.v1.servers.get({ options: [complete] });
+    assert.equal(complete.getResponseHeaders().get("x-yogabase-list-truncated"), undefined);
+});
+
+test("a start carries the optional idempotencyKey, and the named server refusals decode as problems", async () => {
+    let answer = () => new Response(JSON.stringify({ serverId: "srv-01", state: "Allocated", networkPorts: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const { client, calls } = generatedClient(() => answer());
+
+    await client.v1.servers.start.post({ service: "battle", idempotencyKey: "match-42" });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(calls[0].init.body)), { service: "battle", idempotencyKey: "match-42" });
+
+    for (const [status, code] of [[409, "server_idempotency_conflict"], [429, "server_unavailable"], [503, "server_unavailable"], [504, "server_unavailable"]]) {
+        answer = () => new Response(JSON.stringify({ title: "Game server request refused", status, code }), { status, headers: { "Content-Type": "application/problem+json" } });
+        await assert.rejects(client.v1.servers.start.post({ service: "battle", idempotencyKey: "match-42" }),
+            error => error.responseStatusCode === status && error.code === code, `${status}`);
+        await assert.rejects(client.v1.servers.get(), error => error.responseStatusCode === status && error.code === code, `list ${status}`);
+    }
+});

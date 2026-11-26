@@ -18,10 +18,13 @@ export interface YogabaseSessionOptions {
 
 /**
  * A refusal of sign-in, with the gateway's `status` and `code`: `invalid_credentials` (401: a wrong password and an
- * unknown, unconfirmed or locked account alike), `mfa_enrollment_required` (403), `authentication_rate_limited` (429),
- * `mfa_required` (202), `interactive_login_required` (401), an OAuth error such as `invalid_grant`, or
- * `authorization_response_invalid` / `authorization_redirect_mismatch` for an answer that is not this call's. An
- * external sign-in adds the gateway's `external_*` codes and `external_start_invalid` (no https address and state).
+ * unknown, unconfirmed or locked account alike), `credentials_required` (400: no address or password),
+ * `mfa_enrollment_required` (403), `authentication_rate_limited` (429), `mfa_required` (202),
+ * `recovery_code_invalid` (400) and `mfa_challenge_missing` (401) for a recovery code, `interactive_login_required`
+ * (401), an OAuth error such as `invalid_grant`, `id_token_invalid` (502) for an identity token that is not this
+ * client's, or `authorization_response_invalid` / `authorization_redirect_mismatch` for an answer that is not this
+ * call's. An external sign-in adds the gateway's `external_*` codes and `external_start_invalid` (no https address
+ * and state). Signing out adds `token_revocation_failed` or the revocation endpoint's OAuth error.
  */
 export class YogabaseAuthError extends Error {
     public readonly status: number;
@@ -45,6 +48,82 @@ const s256 = async (verifier: string) => base64Url(new Uint8Array(await crypto.s
 type Call = (url: string, init?: RequestInit) => Promise<Response>;
 // An access or refresh token as RFC 6749 appendix A writes one: printable ASCII, so it is safe in a header and a form.
 const isToken = (value: unknown): value is string => typeof value === "string" && /^[\x20-\x7e]+$/.test(value);
+// The gateway's identity token is about a kilobyte; its access token is the large one.
+const maximumIdentityTokenLength = 64 * 1024;
+const maximumSubjectLength = 256;
+// The hash behind an at_hash, by the identity token's signing algorithm: the asymmetric JWS algorithms only. "none" is
+// unsigned, and an HMAC would be keyed with a client secret that a public client does not have.
+const tokenHashes: Record<string, string> = {
+    RS256: "SHA-256", PS256: "SHA-256", ES256: "SHA-256",
+    RS384: "SHA-384", PS384: "SHA-384", ES384: "SHA-384",
+    RS512: "SHA-512", PS512: "SHA-512", ES512: "SHA-512",
+};
+const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const idTokenInvalid = (reason: string) =>
+    refused(502, "id_token_invalid", `The Yogabase authorization server returned an identity token that ${reason}.`);
+
+// One base64url segment of a compact JWT as the JSON object it encodes, or undefined.
+function jwtSegment(segment: string): Record<string, unknown> | undefined {
+    if (!/^[A-Za-z0-9_-]+$/.test(segment) || segment.length % 4 === 1) {
+        return undefined;
+    }
+    try {
+        const binary = atob(segment.replaceAll("-", "+").replaceAll("_", "/"));
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, character => character.charCodeAt(0)));
+        const value: unknown = JSON.parse(text);
+        return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The user id an identity token names (OpenID Connect Core 1.0 section 2), for display and correlation, never for an
+ * authorization decision: the gateway makes those from the access token, which it encrypts for itself. The token came
+ * straight from the issuer's token endpoint over this exchange's own connection, which section 3.1.3.7 accepts in
+ * place of checking its signature, and this client holds no keys, so the signature is not checked. What ties it to
+ * this client and exchange is checked, as the .NET client checks it: a compact JWS under an asymmetric algorithm, the
+ * discovered issuer exactly, this client in `aud` and as `azp` when present (required with several audiences), a
+ * bounded, trimmed `sub`, and, when it carries one, an `at_hash` of the access token beside it. Its times are not
+ * compared with this device's clock.
+ */
+async function identityTokenSubject(idToken: string, issuer: string | undefined, clientId: string, accessToken: string): Promise<string> {
+    const parts = idToken.length <= maximumIdentityTokenLength ? idToken.split(".") : [];
+    if (parts.length !== 3 || parts.some(part => part.length === 0)) {
+        throw idTokenInvalid("is not a signed JWT of a bounded size");
+    }
+    const header = jwtSegment(parts[0]);
+    const claims = jwtSegment(parts[1]);
+    if (!header || !claims) {
+        throw idTokenInvalid("is not readable");
+    }
+    const hash = typeof header.alg === "string" && Object.hasOwn(tokenHashes, header.alg) ? tokenHashes[header.alg] : undefined;
+    if (!hash) {
+        throw idTokenInvalid("is not signed with an asymmetric algorithm");
+    }
+    if (issuer === undefined || claims.iss !== issuer) {
+        throw idTokenInvalid("names another issuer");
+    }
+    const audience = claims.aud;
+    const audiences = typeof audience === "string" ? [audience]
+        : Array.isArray(audience) && audience.every(item => typeof item === "string") ? audience as string[] : [];
+    const hasAuthorizedParty = Object.hasOwn(claims, "azp");
+    if (!audiences.includes(clientId) || (audiences.length > 1 && !hasAuthorizedParty) || (hasAuthorizedParty && claims.azp !== clientId)) {
+        throw idTokenInvalid("was not issued to this client");
+    }
+    const subject = claims.sub;
+    if (typeof subject !== "string" || subject.trim().length === 0 || subject.length > maximumSubjectLength
+        || subject !== subject.trim() || loneSurrogate.test(subject)) {
+        throw idTokenInvalid("names no usable user id");
+    }
+    if (Object.hasOwn(claims, "at_hash")) {
+        const digest = new Uint8Array(await crypto.subtle.digest(hash, new TextEncoder().encode(accessToken)));
+        if (claims.at_hash !== base64Url(digest.subarray(0, digest.length / 2))) {
+            throw idTokenInvalid("belongs to another access token");
+        }
+    }
+    return subject;
+}
 
 // What a browser came back with, held to the redirect URI it was sent to and the state sent: its code, or a refusal.
 function readRedirect(expected: URL, back: URL, state: string): string {
@@ -81,8 +160,8 @@ export class YogabaseSession implements AuthenticationProvider {
     public projectId?: Uuid;
     private readonly publishableKey: string;
     private readonly fetcher: GatewayFetch;
-    private oidc?: { clientId: string; tokenEndpoint: string };
-    private tokens?: { accessToken: string; refreshToken?: string; expiresAt: number };
+    private oidc?: { clientId: string; tokenEndpoint: string; issuer?: string; revocationEndpoint?: string };
+    private tokens?: { accessToken: string; refreshToken?: string; expiresAt: number; userId?: string };
     private refreshing?: Promise<void>;
 
     public constructor(options: YogabaseSessionOptions) {
@@ -108,6 +187,75 @@ export class YogabaseSession implements AuthenticationProvider {
                 throw new YogabaseAuthError(await readProblem(login));
             }
         });
+    }
+
+    /**
+     * Signs in as `signInWithPassword` does, completing an account's second factor with one unused recovery code (for a
+     * user who lost the authenticator) instead of an authenticator code; an account without MFA signs in without
+     * spending it. Each code works once: `400 recovery_code_invalid` for a used or wrong one, `401
+     * mfa_challenge_missing`, and `429 authentication_rate_limited` past the attempt budget.
+     */
+    public async signInWithRecoveryCode(email: string, password: string, recoveryCode: string): Promise<void> {
+        if (typeof recoveryCode !== "string" || recoveryCode.length === 0 || recoveryCode.length > 256 || recoveryCode !== recoveryCode.trim()) {
+            throw new TypeError("recoveryCode must be a recovery code of 1 to 256 characters with no surrounding white space");
+        }
+        await this.signIn(new Map(), async call => {
+            const login = await call(`${this.gatewayHost}/auth/login`, jsonPost({ email, password }));
+            if (login.status === 202) {
+                const used = await call(`${this.gatewayHost}/auth/mfa/recovery/use`, jsonPost({ code: recoveryCode }));
+                if (used.status !== 204) {
+                    throw new YogabaseAuthError(await readProblem(used));
+                }
+            } else if (login.status !== 204) {
+                throw new YogabaseAuthError(await readProblem(login));
+            }
+        });
+    }
+
+    /**
+     * The signed-in user's id: the `sub` of the identity token the token endpoint returned with the tokens, checked as
+     * the .NET client's `Subject` is (see `identityTokenSubject`), for display and correlation, never for authorization.
+     * Undefined before a sign-in, after the session ended, and for a sign-in whose answer carried no identity token. A
+     * refresh keeps it, and a refresh whose identity token names another user is refused and ends the session.
+     */
+    public get userId(): string | undefined {
+        return this.tokens?.userId;
+    }
+
+    /**
+     * Signs out at the gateway and then drops the tokens. The logout carries the session's access token as a bearer,
+     * which revokes the authorization the tokens belong to, so the refresh token is refused from then on (the user's
+     * other devices stay signed in). An access token within a minute of its expiry is not sent, and the refresh token
+     * is revoked at the discovery document's `revocation_endpoint` (RFC 7009) instead; nothing is refreshed to sign
+     * out. A gateway that advertises no revocation endpoint predates it, and its refresh token lapses on its own. A
+     * refusal of either step throws and keeps the tokens, so the call can be repeated. Signing out of a session that
+     * holds no tokens sends nothing.
+     */
+    public async signOut(): Promise<void> {
+        const tokens = this.tokens;
+        if (!tokens) {
+            return;
+        }
+        const bearer = tokens.expiresAt - Date.now() > 60_000 ? tokens.accessToken : undefined;
+        const logout = await this.send(`${this.gatewayHost}/auth/logout`,
+            { method: "POST", headers: bearer ? { Authorization: `Bearer ${bearer}` } : {} });
+        if (!logout.ok) {
+            throw new YogabaseAuthError(await readProblem(logout));
+        }
+        const revocationEndpoint = this.oidc?.revocationEndpoint;
+        if (!bearer && tokens.refreshToken && revocationEndpoint) {
+            const revoked = await this.send(revocationEndpoint, { method: "POST", body: new URLSearchParams({
+                token: tokens.refreshToken, token_type_hint: "refresh_token", client_id: this.oidc!.clientId,
+            }) });
+            if (!revoked.ok) {
+                const refusal = await readProblem(revoked);
+                const oauth = refusal.problem?.error;
+                throw new YogabaseAuthError({ ...refusal, code: typeof oauth === "string" ? oauth : "token_revocation_failed" });
+            }
+        }
+        if (this.tokens === tokens) {
+            this.tokens = undefined;
+        }
     }
 
     /**
@@ -243,6 +391,10 @@ export class YogabaseSession implements AuthenticationProvider {
         const discovery = await read(own(config.oidcDiscoveryEndpoint, "oidcDiscoveryEndpoint"), "discovery document");
         const authorizeEndpoint = own(discovery.authorization_endpoint, "authorization_endpoint");
         const tokenEndpoint = own(discovery.token_endpoint, "token_endpoint");
+        // Optional: a gateway from before 2026-11-25 advertises no revocation endpoint. The issuer is what an identity
+        // token's iss must equal, exactly.
+        const revocationEndpoint = discovery.revocation_endpoint === undefined ? undefined : own(discovery.revocation_endpoint, "revocation_endpoint");
+        const issuer = discovery.issuer === undefined ? undefined : need(discovery.issuer, "issuer");
 
         await identify(call);
 
@@ -257,7 +409,7 @@ export class YogabaseSession implements AuthenticationProvider {
         }
         const code = readRedirect(redirect, new URL(authorize.headers.get("Location") ?? "", redirect), state);
 
-        this.oidc = { clientId, tokenEndpoint };
+        this.oidc = { clientId, tokenEndpoint, issuer, revocationEndpoint };
         await this.exchange({ grant_type: "authorization_code", client_id: clientId, code, redirect_uri: redirect.href, code_verifier: verifier });
         this.projectId = config.projectId;
     }
@@ -310,14 +462,33 @@ export class YogabaseSession implements AuthenticationProvider {
         const refreshToken = token?.refresh_token ?? undefined;
         const tokenType = token?.token_type;
         const expiresIn = token?.expires_in;
+        const idToken = token?.id_token;
         if (!isToken(accessToken) || (refreshToken !== undefined && !isToken(refreshToken))
             || typeof tokenType !== "string" || tokenType.toLowerCase() !== "bearer"
-            || typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 86_400) {
+            || typeof expiresIn !== "number" || !Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 86_400
+            || (idToken !== undefined && (typeof idToken !== "string" || idToken.length === 0))) {
             if (refresh) {
                 this.tokens = undefined;
             }
             throw refused(502, "token_response_invalid", "Yogabase returned an invalid token response.");
         }
-        this.tokens = { accessToken, refreshToken, expiresAt: Date.now() + expiresIn * 1000 };
+        // A refresh without an identity token continues the same user, and one that names another user is refused
+        // (OpenID Connect Core 1.0 section 12.2); either refusal of a refresh answer ends the session, as above.
+        const continued = refresh ? this.tokens?.userId : undefined;
+        let userId = continued;
+        if (typeof idToken === "string") {
+            try {
+                userId = await identityTokenSubject(idToken, this.oidc!.issuer, this.oidc!.clientId, accessToken);
+                if (continued !== undefined && userId !== continued) {
+                    throw idTokenInvalid("names another user than the session it refreshes");
+                }
+            } catch (error) {
+                if (refresh) {
+                    this.tokens = undefined;
+                }
+                throw error;
+            }
+        }
+        this.tokens = { accessToken, refreshToken, expiresAt: Date.now() + expiresIn * 1000, userId };
     }
 }
