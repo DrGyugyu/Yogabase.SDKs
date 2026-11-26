@@ -196,14 +196,15 @@
       "rsync": "3.2.7-1ubuntu1.5 from archive.ubuntu.com, for scripts/regenerate-clients.sh"
     },
     "macosWorkstation": {
-      "date": "2026-11-25",
+      "date": "2026-11-26",
       "platform": "macOS 26.2 arm64",
-      "dotnet": "SDK 10.0.404 (global.json 10.0.400 with latestPatch), runtime 10.0.15; --locked-mode restore and a Release build with no warnings; 1031 tests across the solution, 1030 passed and the live smoke test skipped (client 599 with 598 passed, runtime host 163, Lambda 235, server-path probe 34), from each test assembly and again from dotnet test on the solution",
-      "typescript": "Node 25.9.0, npm 11.12.1; npm ci, then npm test: 109 tests, 108 passed and the live smoke test skipped",
-      "python": "CPython 3.13.12 and 3.12.13, each in an environment made from both locks with --require-hashes, from source under -X dev with ResourceWarning as an error: 123 tests, 122 passed and the live smoke test skipped, on both; python -m build --no-isolation built the sdist and wheel on 3.13.12, which were not installed or tested",
-      "java": "OpenJDK 21.0.10, javac --release 17 against the Kiota 1.9.3 closure already in the local Maven repository; this machine has no Maven, so mvn test-compile and mvn package did not run; the six check programs passed (generated surface 26, Jobs 336, Schedules 1988, sign-in 160)",
-      "dart": "3.13.5 stable; dart pub get --enforce-lockfile left the lockfile unchanged, dart analyze --fatal-infos --fatal-warnings reported no issues and the five source programs passed",
-      "notRun": "every live smoke test (no installation was used; each was run without its variables and skipped), the Unity Editor compile check (no Editor response file on this machine: the script said so and exited 2), and the identity-token checks of the .NET session against a real gateway"
+      "contracts": "the five mirrors byte-identical to the product's published documents (client c07ac5d943e7ba1cedff7b8cd151cd1c5d7772d1432f96bb842f1390576f64db, builds b4b0ad423e71aa35d4334254e0024827a3034f10874db8f785d9ee2aa781a268, the other three unchanged); scripts/regenerate-clients.sh with Kiota 1.34.1 (NuGet package SHA-256 4aa14f12d573d5644eb167b837c4fa10d7d7b7ec4a6634b8bc4026269f9a7671) run twice: the second run left the TypeScript tree unchanged and wrote the same frozen-tree changes as the first, which were put back",
+      "dotnet": "SDK 10.0.404 (global.json 10.0.400 with latestPatch), runtime 10.0.15; --locked-mode restore and a Release build with no warnings (warnings are errors); 1073 tests across the solution, 1072 passed and the live smoke test skipped (client 641 with 640 passed, runtime host 163, Lambda 235, server-path probe 34), from each test assembly and again from dotnet test on the solution; ContractDigestTests, ContractOperationParityTests and ContractLimitsAndCodesTests: 39 passed",
+      "typescript": "Node 25.9.0, npm 11.12.1; npm test over the installed locked node_modules (npm ls --all clean; npm ci was not rerun): 122 tests, 121 passed and the live smoke test skipped",
+      "python": "CPython 3.13.12 and 3.12.13, each in a fresh environment made from requirements.lock with --require-hashes, from source under -X dev with ResourceWarning as an error: 136 tests, 135 passed and the live smoke test skipped, on both; python -m build did not run",
+      "java": "OpenJDK 21.0.10, javac --release 17 against the Kiota 1.9.3 closure already in the local Maven repository; this machine has no Maven, so mvn test-compile and mvn package did not run; the seven check programs passed (generated surface 26, Jobs 336, Schedules 1988, sign-in 160, sign-in user and sign-out 76, storage key, Delivery)",
+      "dart": "3.13.5 stable; dart pub get --enforce-lockfile left the lockfile unchanged, dart analyze --fatal-infos --fatal-warnings reported no issues and the six source programs passed (the new one: sign-in user and sign-out, 11 checks)",
+      "notRun": "every live smoke test (no installation was used; each was run without its variables and skipped), the Unity Editor compile check (no Editor response file on this machine: the script said so), the sign-out, recovery-code and identity-token code of every client against a real gateway, and the Python, Java and Dart generated trees and schedule clients, which stay frozen on the 2026-10-08 contract (their schedule clients still allow a deadline of up to 86400 seconds, which the gateway now refuses above 3600)"
     },
     "dotnetSdk": "10.0.400",
     "node": "25.9.0",

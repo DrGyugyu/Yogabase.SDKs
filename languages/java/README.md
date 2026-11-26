@@ -46,6 +46,9 @@ Schedules (1988) and sign-in (120). On 2026-11-25, on macOS arm64 with JDK 21.0.
 the check programs were compiled with `javac --release 17` against the same Kiota 1.9.3 jars (that machine
 has no Maven, so the two `mvn` commands above did not run) and all six passed, sign-in now with 160 checks:
 the package is frozen, and only `YogabaseSession`, `YogabaseSignIn` and their check program changed.
+On 2026-11-26, the same way, after `YogabaseSignIn` and `YogabaseSession` gained the user id, sign-out at
+the gateway and the recovery code, all seven passed: the six (sign-in still 160) and
+`YogabaseSignInUserAndSignOutTest` (76 checks). The generated tree was not regenerated.
 
 ## Signing in
 

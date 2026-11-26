@@ -538,6 +538,12 @@ locks with `--require-hashes`, from source under `-X dev` with `ResourceWarning`
 unusable answer do to the session). `python -m build --no-isolation` built the sdist and wheel on 3.13.12;
 they were not installed or tested. The package is frozen; only `sign_in.py` and its tests changed.
 
+Run on 2026-11-26 on the same machine and CPython versions, each in a fresh environment made from
+`requirements.lock` with `--require-hashes`, under `-X dev` with `ResourceWarning` as an error, after
+`sign_in.py` gained the user id, sign-out at the gateway and the recovery code: 136 tests, 135 passed and
+the live smoke test skipped, on both (the 123 and 13 in `tests/test_sign_in_user_and_sign_out.py`).
+`python -m build` did not run, and the generated tree was not regenerated.
+
 ## Licence
 
 Apache-2.0; see [LICENSE.md](LICENSE.md).

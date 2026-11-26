@@ -417,6 +417,7 @@ dart run test/yogabase_delivery_source_test.dart
 dart run test/yogabase_jobs_source_test.dart
 dart run test/yogabase_schedules_source_test.dart
 dart run test/yogabase_sign_in_source_test.dart
+dart run test/yogabase_sign_in_user_and_sign_out_source_test.dart
 dart run test/yogabase_storage_source_test.dart
 ```
 
@@ -467,6 +468,12 @@ On 2026-11-25, on macOS arm64 with Dart 3.13.5, `dart pub get --enforce-lockfile
 `dart analyze --fatal-infos --fatal-warnings` (no issues) and the five programs (all `PASS`) ran again; the
 smoke program printed SKIPPED. The package is frozen; only `yogabase_sign_in.dart` and its test program
 changed, to end the session on a refused refresh.
+
+On 2026-11-26, on the same machine and Dart, after `yogabase_sign_in.dart` gained the user id, sign-out at
+the gateway and the recovery-code sign-in, `dart pub get --enforce-lockfile` left the lockfile unchanged,
+`dart analyze --fatal-infos --fatal-warnings` reported no issues and six programs passed: the five and
+`test/yogabase_sign_in_user_and_sign_out_source_test.dart` (11 checks). The generated tree was not
+regenerated.
 
 ## Licence
 
