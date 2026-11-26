@@ -1169,7 +1169,7 @@
     "securitySchemes": {
       "projectOAuth": {
         "type": "oauth2",
-        "description": "The project realm's public PKCE client. Refresh tokens rotate: each refresh retires the token presented, and presenting a retired one ends the whole session. A client revokes its refresh token at the provider metadata's revocation_endpoint (/connect/revoke, RFC 7009, with its client_id).",
+        "description": "The project realm's public PKCE client. Refresh tokens rotate: each refresh retires the token presented, and presenting a retired one ends the whole session. A client revokes its refresh token at the provider metadata's revocation_endpoint (/connect/revoke, RFC 7009, with its client_id). An access token is bound to the environment whose gateway minted it: another environment's application or realtime gateway answers it 401, and a token minted before this binding (2026-11-26) is refused once, after which a refresh issues a bound one.",
         "flows": {
           "authorizationCode": {
             "authorizationUrl": "/connect/authorize",

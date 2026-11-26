@@ -97,7 +97,10 @@ Future<void> main() async {
   from before 2026-11-25 advertises no revocation endpoint and revokes nothing. Completing a password reset,
   enrolling an authenticator and an administrator's MFA reset also end every refresh token the user holds: the
   next refresh is `400 invalid_grant`, which ends the session as below. A session's access token is accepted only
-  by the gateway of the environment that issued it.
+  by the gateway of the environment that issued it. A token issued before gateways began binding tokens
+  (2026-11-26) is refused once with `401` after that upgrade, and a refresh issues a bound one: the session has no
+  call that forces a refresh, so sign in again, or let `getAccessToken()` refresh it on its own within a minute of
+  its expiry.
 - **A recovery code** completes the second factor for a user who lost the authenticator:
   `signInWithPassword(gateway, key, email, password, recoveryCode: code)` (`400 recovery_code_invalid`,
   `401 mfa_challenge_missing`, `429 authentication_rate_limited`; an account without MFA signs in without spending

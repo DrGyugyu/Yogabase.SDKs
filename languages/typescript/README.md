@@ -90,7 +90,9 @@ answers, keeps the tokens, and a refused sign-in leaves the tokens the session a
   which ends the session as above; sign in again.
 - **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
   issued it, and a sibling environment's gateway refuses it (`401`). The session sends its token to its own
-  `gatewayHost` only.
+  `gatewayHost` only. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401`
+  after that upgrade, and a refresh issues a bound one: this session has no call that forces a refresh, so sign in
+  again, or let `accessToken()` refresh it on its own within a minute of its expiry.
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`yogabase.auth.signup.post({ email, password })`) and must follow the link in the confirmation
@@ -394,7 +396,7 @@ await schedules.delete("nightly", schedule.eTag);   // If-Match (204)
   is still queued (failure code `schedule_occurrence_replaced`) and starts the new one, but skips it while one
   is running, because nothing can interrupt a Lambda that is executing. A skipped occurrence is consumed, not
   deferred. A manual run is not an occurrence, so the policy neither holds it back nor is held back by it, and
-  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `c07ac5d9…`) describes this; a build of
+  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `bb6a9470…`) describes this; a build of
   the product from before it starts every occurrence whichever policy is chosen and accepts any id but one with
   a `/` (a 400).
 

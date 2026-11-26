@@ -92,7 +92,9 @@ the authorize step answers `interactive_login_required`.
 - **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
   issued it, and a sibling environment's gateway refuses it (`401`), so a client signed in at one environment's
   gateway cannot call another's with that session; this client sends its tokens only to the gateway it was created
-  for.
+  for. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401` after that
+  upgrade: call `Auth.RefreshAsync()` once and repeat the call, because the refreshed token is bound, and sign in
+  again only if that is refused too.
 - **The session names the user.** A sign-in returns a session whose `Subject` is the user's id: the `sub` of the
   identity token the token endpoint returns for the `openid` scope, which the bootstrap always grants. The access
   token is never opened, because the gateway encrypts it for itself. The identity token is held to this client (a
