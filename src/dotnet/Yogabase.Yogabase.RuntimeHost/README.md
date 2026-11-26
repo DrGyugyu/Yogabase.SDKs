@@ -31,7 +31,7 @@ await host.ShutdownAsync();           // begin an auditable drain
 ## Refusals and the startup window
 
 A refused call throws `YogabaseRuntimeHostException`, carrying the HTTP status, the relay's `code`
-and the raw body. One code is not terminal. A freshly started Pod's first calls can reach the relay
+and the raw body. Two codes are not terminal. A freshly started Pod's first calls can reach the relay
 before the member has reported that Pod, and the relay then answers
 `503 RUNTIME_HOST_INSTANCE_PENDING` with a `retryAfterSeconds` hint. `HeartbeatOnceAsync` and
 `ReadyAsync` wait that out, each wait being the hint (2 seconds without one), until
@@ -40,12 +40,19 @@ and then throw the last pending refusal. Every other code is thrown on the first
 `ReserveAsync`, `ShutdownAsync` and the assignment watch never wait. Tests substitute
 `StartupPendingDelay` so nothing sleeps.
 
+The other is `503 RUNTIME_HOST_UNAVAILABLE`, which any of the five operations can answer: the call
+could not be completed, so repeat it. The contract made it retryable on 2026-11-26 (it had said an
+open-gate build never answers it, and a build whose compiled runtime-host gate is closed still answers
+it to every call). It carries no `retryAfterSeconds`, `IsRetryable` is true, and it is thrown at once
+like `429` and `504`, not waited out.
+
 The relay answers three statuses with no body at all: `413` (the request body is over its 64 KiB
 limit), `429` (64 calls of this Pod are already waiting for their answers; nothing was forwarded)
 and `504` (no answer within its 30 seconds, so the call may or may not have taken effect). Each
 throws `YogabaseRuntimeHostException` too, with that status, the code `UNKNOWN` and an empty
-`BodyJson`. `IsRetryable` is true for the pending refusal, `429` and `504` and false for everything
-else, `413` included. The client does not retry `429` or `504` itself: repeat `ReadyAsync`,
+`BodyJson`. `IsRetryable` is true for the pending refusal, `RUNTIME_HOST_UNAVAILABLE`, `429` and
+`504` and false for everything else, `413` included. The client does not retry
+`RUNTIME_HOST_UNAVAILABLE`, `429` or `504` itself: repeat `ReadyAsync`,
 `ReserveAsync`, `ShutdownAsync` and the assignment read as they were, and a heartbeat with the next
 sequence, which `HeartbeatOnceAsync` sends.
 
@@ -76,8 +83,8 @@ callback) treats a failed poll as the contract does for the assignments route:
   `await foreach`. The terminal set is what the document lists for the route: `RUNTIME_HOST_RELAY_INVALID`,
   `RUNTIME_HOST_REQUEST_INVALID`, `RUNTIME_HOST_RESUME_TOKEN_INVALID`, `RUNTIME_HOST_STALE_EPOCH` and
   `RUNTIME_HOST_WRONG_GENERATION`.
-- A retryable answer (`IsRetryable`: the pending refusal, `429`, `504`, the client's own request
-  timeout) and a transport fault (`HttpRequestException`, `IOException`) are tried again on the next
+- A retryable answer (`IsRetryable`: the pending refusal, `RUNTIME_HOST_UNAVAILABLE`, `429`, `504`,
+  the client's own request timeout) and a transport fault (`HttpRequestException`, `IOException`) are tried again on the next
   tick with the same resume token, silently.
 - Anything else, such as a refusal the document does not list for the route or a page that is not
   JSON, goes to `onFailure` and the watch keeps polling. The same failure on consecutive polls is
@@ -127,7 +134,8 @@ The five routes, the lease and page shapes, the refusal codes and the relay's li
 body, 64 pending calls, a 30 second answer timeout, 100 events per page, reservations clamped to
 1-600 seconds, a 30 second lease, a 2 second retry hint) are those of
 `contracts/yogabase-runtime-host-self-v1.openapi.json` in the SDK repository, a byte-identical copy
-of the document the product published on 2026-10-20. The SDK does not generate from it: this client is
+of the document the product published on 2026-10-20 and revised on 2026-11-26 in description text
+only (SHA-256 `2dddade3…`), when `RUNTIME_HOST_UNAVAILABLE` became retryable. The SDK does not generate from it: this client is
 authored, and `YogabaseRuntimeHostContractTests` holds its routes, limits and refusal codes to the
 document.
 

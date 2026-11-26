@@ -656,6 +656,19 @@ public static class YogabaseRealtimePresenceLimits
     public const string StoreUnavailable = "presence_store_unavailable";
 }
 
+/// <summary>The realtime gateway's refusal of a connection whose session has ended.</summary>
+public static class YogabaseRealtimeErrors
+{
+    /// <summary>
+    /// 401: the realtime gateway refused this session's access token, the realm's name for which is
+    /// <c>invalid_token</c>. The session ended (a sign-out, a completed password reset, an
+    /// authenticator enrolment, or an administrator's MFA reset, disable or delete of the account),
+    /// so no reconnect with it can succeed: sign in again, then connect. The gateway closes an open
+    /// connection of an ended session at its next hub call, and otherwise within 30 seconds.
+    /// </summary>
+    public const string SessionEnded = "invalid_token";
+}
+
 public interface IYogabaseRealtime
 {
     bool IsConnected { get; }
@@ -664,6 +677,24 @@ public interface IYogabaseRealtime
     /// <summary>A subject joined or left a topic this connection tracks or is subscribed to.</summary>
     event Func<YogabaseRealtimePresenceEvent, Task>? PresenceChanged;
 
+    /// <summary>
+    /// The connection closed and will not reconnect by itself. The argument is <see langword="null"/>
+    /// after <see cref="DisconnectAsync"/> and when the gateway closed the connection without naming an
+    /// error (it does that to a connection whose session ended, at its next hub call or within 30
+    /// seconds; the next <see cref="ConnectAsync"/> then says which it was). It is a
+    /// <see cref="YogabaseApiException"/> with <see cref="YogabaseRealtimeErrors.SessionEnded"/> (401)
+    /// when a reconnect was refused because the session ended: the client stops reconnecting at
+    /// that refusal instead of trying again. Otherwise it is the error the connection closed with,
+    /// after the automatic reconnects (at 0, 2, 10 and 30 seconds) were spent.
+    /// </summary>
+    event Func<Exception?, Task>? Closed;
+
+    /// <summary>
+    /// Opens the connection, or does nothing when it is open. A gateway that refuses this session's
+    /// access token, because the session ended, throws a <see cref="YogabaseApiException"/> with
+    /// <see cref="YogabaseRealtimeErrors.SessionEnded"/> (401), and so does a session whose refresh
+    /// the gateway refused as <c>invalid_grant</c>; every call that connects first does the same.
+    /// </summary>
     Task ConnectAsync(CancellationToken cancellationToken = default);
     Task DisconnectAsync(CancellationToken cancellationToken = default);
     Task<IAsyncDisposable> SubscribeAsync(string topic, CancellationToken cancellationToken = default);

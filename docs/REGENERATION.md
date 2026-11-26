@@ -57,7 +57,8 @@ which are exactly the loopback relay routes a workload's runtime-host client spe
 the lease and page schemas, each route's refusal codes and the relay's own limits (64 KiB request
 body, 64 pending calls, 30 s answer timeout, 100 events per page, reservations clamped to 1-600 s,
 30 s lease, 300 s drain window, 2 s retry hint) in its `x-yogabase-runtime-host-relay` extension.
-It was mirrored on 2026-10-20.
+It was mirrored on 2026-10-20 and again on 2026-11-26, when only descriptions changed: the code
+`RUNTIME_HOST_UNAVAILABLE` became retryable, which the authored client's `IsRetryable` follows.
 
 **The SDK does not generate from it**, as it does not from the instance-addressed document above:
 the contract and its `.sha256` sidecar are recorded here, and this script verifies the checksum, but

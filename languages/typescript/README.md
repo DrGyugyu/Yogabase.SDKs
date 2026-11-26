@@ -9,7 +9,8 @@ The generated REST surface includes bootstrap, signup and interactive auth endpo
 Storage, stateless Function invocation, Actor Lambda invocation, Workflow start/cancel, and the durable Jobs
 and schedule routes (which authored clients below sit beside). The
 contract returns a separate realtime origin, but this package does not yet include or qualify a
-TypeScript SignalR wrapper. The package is not yet on a package registry; build it from source as below.
+TypeScript SignalR wrapper. An application that connects there with its own SignalR client treats a reconnect
+answered `401 invalid_token` as the session having ended (sign in again), not as a dropped connection to retry. The package is not yet on a package registry; build it from source as below.
 TypeScript generation and its Kiota runtime are preview dependencies.
 
 ## Getting started
@@ -87,10 +88,15 @@ answers, keeps the tokens, and a refused sign-in leaves the tokens the session a
   working until it lapses, though this session no longer holds it.
 - **Other things end a session.** Completing a password reset, enrolling an authenticator (on any device) and an
   administrator's MFA reset each end every refresh token the user holds: the next refresh is `400 invalid_grant`,
-  which ends the session as above; sign in again. A completed password reset, an administrator's MFA reset,
+  which ends the session as above; sign in again. Enrolling an authenticator (`/auth/mfa/setup` and
+  `/auth/mfa/confirm`, through the generated builders) ends every other session of the account at once
+  (2026-11-26): their access tokens are refused with `401` from then on, not at their expiry. This session renews
+  nothing after an enrolment, so sign in again here too; a `409 mfa_concurrent_update` from the confirmation means
+  a session could not be ended and MFA stays off. A completed password reset, an administrator's MFA reset,
   disable or delete of the account (2026-11-26) also end every session it held: the application gateway refuses
-  the access token in hand with `401` from then on (the realtime gateway accepts it until its own expiry, at most
-  15 minutes), and the next refresh is `400 invalid_grant`. An enable after a disable restores no session, and
+  the access token in hand with `401` from then on (the realtime gateway refuses it too, with `401 invalid_token`,
+  and closes an open connection of that session at its next hub call, and otherwise within 30 seconds), and the
+  next refresh is `400 invalid_grant`. An enable after a disable restores no session, and
   after a delete the password signs in no one: signing up again with the same address makes a new user with a new
   `userId`, and the old one's Data API rows and Storage objects stay under the old one. A `409` from the
   password-reset completion means a session could not be ended at that moment and nothing was changed; send it
@@ -403,7 +409,7 @@ await schedules.delete("nightly", schedule.eTag);   // If-Match (204)
   is still queued (failure code `schedule_occurrence_replaced`) and starts the new one, but skips it while one
   is running, because nothing can interrupt a Lambda that is executing. A skipped occurrence is consumed, not
   deferred. A manual run is not an occurrence, so the policy neither holds it back nor is held back by it, and
-  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `7dbaa823…`) describes this; a build of
+  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `d2240aac…`) describes this; a build of
   the product from before it starts every occurrence whichever policy is chosen and accepts any id but one with
   a `/` (a 400).
 

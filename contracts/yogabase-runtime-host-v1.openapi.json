@@ -3,7 +3,7 @@
   "info": {
     "title": "Yogabase Runtime Host API",
     "version": "v1",
-    "description": "Instance-only runtime-host lifecycle contract (roadmap D2). Calls are made by (or on behalf of) a single running runtime-host instance and by the Control Plane-side allocator; human administration, delivery, and application traffic are deliberately outside this contract. The whole surface ships fail-closed: until the compiled runtime-host qualification evidence is accepted, every route answers 503 RUNTIME_HOST_UNAVAILABLE. Compatibility policy is N/N-1: when a v2 of this contract is published, v1 remains served for at least one release cycle so SDK families can migrate without a flag day."
+    "description": "Instance-only runtime-host lifecycle contract. Calls are made by (or on behalf of) a single running runtime-host instance and by the Control Plane-side allocator; human administration, delivery, and application traffic are deliberately outside this contract. The whole surface ships fail-closed: until the compiled runtime-host qualification evidence is accepted, every route answers 503 RUNTIME_HOST_UNAVAILABLE. Compatibility policy is N/N-1: when a v2 of this contract is published, v1 remains served for at least one release cycle so SDK families can migrate without a flag day."
   },
   "servers": [
     {
@@ -325,7 +325,7 @@
         }
       },
       "Unavailable": {
-        "description": "Runtime hosting is honestly unavailable: the compiled qualification gate is false because the enabling ADR is not accepted and the five-SDK conformance plus real-EKS exit has not passed.",
+        "description": "Runtime hosting is honestly unavailable: this build's compiled runtime-host gate is closed because no local rehearsal has qualified it, so no lifecycle call is served.",
         "content": {
           "application/problem+json": {
             "schema": {

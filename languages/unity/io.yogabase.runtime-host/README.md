@@ -221,7 +221,10 @@ answer while the member has not reported a freshly started Pod yet, for up to
 `YogabaseRuntimeHostOptions.StartupPendingBudget` (default 60 seconds), and throw every other
 refusal at once. The relay's three bodyless answers, `413`, `429` and `504`, throw
 `YogabaseRuntimeHostException` too, with their status; `IsRetryable` is true for the pending
-refusal, `429` and `504` and false for `413`. `Connect(onHeartbeatFailure)` reports the failures the
+refusal, `429` and `504` and false for `413`. `503 RUNTIME_HOST_UNAVAILABLE`, which any call can
+answer (the call could not be completed; repeat it), is retryable too since the contract of
+2026-11-26, with no `retryAfterSeconds`: it is thrown at once with `IsRetryable` true, and the
+assignment watch polls again on it. `Connect(onHeartbeatFailure)` reports the failures the
 background loop otherwise swallows. See `docs/UNITY_DEDICATED_SERVER.md` for the details.
 
 `YogabaseRuntimeHostOptions.RequestTimeout` defaults to the relay's 30 second answer timeout plus 10

@@ -139,7 +139,7 @@
     "supportedHubProtocols": ["json", "messagepack"],
     "protocolSelection": "client-handshake",
     "clientMethods": ["Subscribe", "Unsubscribe", "InvokeLambda"],
-    "authenticationExpiry": "The gateway ends a connection when the access token it was opened with expires (a project access token lives 15 minutes). Subscriptions and tracked presence live on the connection and end with it. A client that keeps listening reconnects with a fresh access token before or when that happens and repeats its Subscribe and TrackPresence calls; nothing is replayed for the time it was disconnected.",
+    "authenticationExpiry": "The gateway ends a connection when the access token it was opened with expires (a project access token lives 15 minutes). Subscriptions and tracked presence live on the connection and end with it. A client that keeps listening reconnects with a fresh access token before or when that happens and repeats its Subscribe and TrackPresence calls; nothing is replayed for the time it was disconnected. A connection whose session is ended (sign-out, an administrator's MFA reset, a disable or delete, a completed password reset, an authenticator enrolment) is closed at its next hub call, and otherwise within 30 seconds.",
     "lambdaIngress": {
       "selection": "signed-artifact-binding",
       "durability": "ysql-queue-or-platform-actor",

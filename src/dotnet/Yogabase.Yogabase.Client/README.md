@@ -89,10 +89,15 @@ the authorize step answers `interactive_login_required`.
   MFA reset each end every refresh token the user holds, on every device: the next refresh is
   `400 invalid_grant`, which ends the stored session, as above. `Auth.ConfirmMfaAsync` renews this client's own
   session when it held one (at setup or at the confirmation), with the identity cookie the gateway re-issued.
-  A completed password reset, an administrator's MFA reset, disable or delete of the account (2026-11-26) also
-  end every session it held: the application gateway refuses the access token in hand with `401` from then on
-  (the realtime gateway accepts it until its own expiry, at most 15 minutes), and `Auth.RefreshAsync()` is
-  `400 invalid_grant`, which ends the stored session; sign in again. An enable after a disable restores no
+  Enrolling an authenticator (`SetupMfaAsync` and `ConfirmMfaAsync`) ends every other session of the account at
+  once (2026-11-26): their access tokens are refused with `401` from then on, not at their expiry, so the user's
+  other devices sign in again; a `409 mfa_concurrent_update` from the confirmation means a session could not be
+  ended and MFA stays off. A completed password reset, an administrator's MFA reset, disable or delete of the
+  account (2026-11-26) also end every session it held: the application gateway refuses the access token in hand
+  with `401` from then on, and `Auth.RefreshAsync()` is `400 invalid_grant`, which ends the stored session; sign
+  in again. The realtime gateway refuses that token too: an open connection of an ended session is closed at its
+  next hub call, and otherwise within 30 seconds, and connecting again with it is refused
+  (see [Realtime and the end of a session](#realtime-and-the-end-of-a-session)). An enable after a disable restores no
   session, and after a delete the password signs in no one: signing up again with the same address makes a new
   user with a new `Subject`, and the old one's Data API rows and Storage objects stay under the old one. A
   `409` from `Auth.CompletePasswordResetAsync` means a session could not be ended at that moment and nothing
@@ -626,6 +631,43 @@ or for another topic, is refused as `realtime_presence_invalid`. The hub's refus
 
 These are pinned by `RealtimePresenceTests` against a real SignalR hub on loopback that speaks the
 product hub's presence surface; no live installation has run them.
+
+## Realtime and the end of a session
+
+A connection ends when the access token it was opened with expires (15 minutes after it was issued),
+and its subscriptions and tracked presence end with it; nothing sent while it was away is replayed.
+A connection whose session is ended (a sign-out, a completed password reset, an authenticator
+enrolment, an administrator's MFA reset, disable or delete) is closed by the gateway at its next hub
+call, and otherwise within 30 seconds, and the gateway refuses that session's token from then on with
+`401 invalid_token`. The client names that refusal, and stops at it:
+
+- `ConnectAsync`, and every call that connects first, throws `YogabaseApiException` with status 401 and
+  code `YogabaseRealtimeErrors.SessionEnded` (`invalid_token`) when the gateway refuses the token, and
+  also when the session's refresh was refused as `invalid_grant`. A hub call the gateway refuses because
+  the session ended throws the same.
+- The automatic reconnect after a dropped transport (at 0, 2, 10 and 30 seconds) ends at that refusal
+  instead of trying again, and `Realtime.Closed` is raised with the same exception.
+- `Realtime.Closed` is raised whenever the connection closes and will not reconnect by itself: with
+  `null` after `DisconnectAsync` and when the gateway closed it without naming an error (as it closes an
+  ended session's connection; the next `ConnectAsync` says whether that was the session), with the
+  session-ended exception above, or with the error the connection closed with once the reconnects were
+  spent.
+
+```csharp
+yogabase.Realtime.Closed += async error =>
+{
+    if (error is YogabaseApiException { Code: YogabaseRealtimeErrors.SessionEnded })
+    {
+        await SignInAgainAsync(); // then ConnectAsync and SubscribeAsync again
+    }
+};
+```
+
+Desired subscriptions and tracked topics are kept, so a `ConnectAsync` after a new sign-in subscribes
+and tracks them again. A 401 for any other reason the gateway has (a token of another environment) is
+named the same way. `RealtimeSessionEndTests` pins this against a real SignalR hub on loopback that
+refuses an ended session's negotiation and hub calls as the product's realtime gateway does; no live
+installation has run it.
 
 ## Workload delivery
 

@@ -285,6 +285,11 @@ The relay also answers `413`, `429` and `504` with no body at all; each throws
 `YogabaseRuntimeHostException` with that status and the code `UNKNOWN`, and `IsRetryable` is true
 for the pending refusal, `429` (64 calls already waiting) and `504` (no answer within 30 seconds, so
 the call may or may not have taken effect) and false for `413`. Nothing waits those two out for you.
+Any call can also be answered `503 RUNTIME_HOST_UNAVAILABLE`: the call could not be completed, so
+repeat it. It carries no `retryAfterSeconds`, `IsRetryable` is true (the contract made it retryable on
+2026-11-26; a build whose runtime-host gate is closed answers it to every call), and it is thrown at
+once rather than waited out, so a build that quits on an exception should first check
+`IsRetryable`.
 The background loop keeps running after a failed heartbeat; pass a callback,
 `runtime.Connect(exception => Log(exception.Message))`, to see those failures.
 
