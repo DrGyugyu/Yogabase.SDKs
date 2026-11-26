@@ -81,8 +81,27 @@ Future<void> main() async {
 - **The session** holds the rotating tokens and the `projectId` (the bootstrap's, which the generated
   builders and the Jobs and schedules clients ask for). It refreshes them a minute before they expire,
   once however many calls are waiting, and adds the bearer only to requests for the gateway origin.
-  `getAccessToken()` returns the current token. It does not name the user: the gateway encrypts its
-  access tokens for itself, and this client does not read the identity token.
+  `getAccessToken()` returns the current token.
+- **The session names the user** (since 2026-11-26). `session.userId` is the `sub` of the identity token the
+  token endpoint returns (the gateway encrypts its access tokens for itself), held to this client as the .NET
+  client's `Subject` is: a compact JWS under an asymmetric algorithm, `iss` equal to the discovery document's
+  `issuer` exactly, this client in `aud` and as `azp` when present (required with several audiences), a trimmed
+  `sub` of at most 256 characters, and an `at_hash`, when present, of the access token beside it. The signature
+  and the times are not checked, so it is for display and correlation, never authorization. A failing token is
+  `502 id_token_invalid` and nothing is kept; without one `userId` is null. A refresh keeps it, and one whose
+  identity token names another user ends the session.
+- **Signing out ends the session at the gateway.** `await session.signOut()` posts `/auth/logout` with the access
+  token as a bearer, which revokes the session's refresh token (the user's other devices stay signed in), then
+  drops the tokens. An access token within a minute of its expiry is not sent; the refresh token is revoked at the
+  discovery document's `revocation_endpoint` (RFC 7009) instead. A refusal throws and keeps the tokens. A gateway
+  from before 2026-11-25 advertises no revocation endpoint and revokes nothing. Completing a password reset,
+  enrolling an authenticator and an administrator's MFA reset also end every refresh token the user holds: the
+  next refresh is `400 invalid_grant`, which ends the session as below. A session's access token is accepted only
+  by the gateway of the environment that issued it.
+- **A recovery code** completes the second factor for a user who lost the authenticator:
+  `signInWithPassword(gateway, key, email, password, recoveryCode: code)` (`400 recovery_code_invalid`,
+  `401 mfa_challenge_missing`, `429 authentication_rate_limited`; an account without MFA signs in without spending
+  it). A login without an address or password is `400 credentials_required`.
 - **A refresh can end the session.** The gateway rotates refresh tokens, so once it answers a refresh
   with a 200 it has redeemed the one sent. An answer the client then refuses
   (`502 token_response_invalid`: not JSON, no bearer access token, a lifetime that is not a whole number

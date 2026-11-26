@@ -30,9 +30,9 @@ class YogabaseAuthException implements Exception {
 /// redeemed the one sent whatever its body turned out to be, and `400 invalid_grant` says the token is invalid,
 /// expired, revoked or already redeemed (RFC 6749 section 5.2). After either, [getAccessToken] throws
 /// `401 authentication_required` until the user signs in again. Any other refusal, and a refresh that is never
-/// answered, keeps the tokens. The session does not name the user.
+/// answered, keeps the tokens.
 class YogabaseSession implements AuthenticationProvider {
-  YogabaseSession._(this._gateway, this.projectId, this._clientId, this._tokenEndpoint, this._http);
+  YogabaseSession._(this._gateway, this.projectId, this._clientId, this._tokenEndpoint, this._http, this._issuer, this._revocationEndpoint);
 
   /// The project's id from its client configuration.
   final String projectId;
@@ -40,10 +40,51 @@ class YogabaseSession implements AuthenticationProvider {
   final String _clientId;
   final Uri _tokenEndpoint;
   final http.Client? _http;
+  final String? _issuer;
+  final Uri? _revocationEndpoint;
   String _accessToken = '';
   String? _refreshToken;
+  String? _userId;
   DateTime _expiresAt = DateTime.fromMillisecondsSinceEpoch(0);
   Future<void>? _refreshing;
+
+  /// The signed-in user's id: the `sub` of the identity token the token endpoint returned, held to this client as the
+  /// .NET client's `Subject` is (see [_identityTokenSubject]), for display and correlation, never for authorization.
+  /// Null for a sign-in answered without one and once the session has ended. A refresh keeps it, and a refresh whose
+  /// identity token names another user ends the session.
+  String? get userId => _userId;
+
+  /// Signs out at the gateway, then drops the tokens. The logout carries the access token as a bearer, which revokes
+  /// the authorization the tokens belong to, so the refresh token is refused from then on (the user's other devices stay
+  /// signed in). An access token within a minute of its expiry is not sent, and the refresh token is revoked at the
+  /// discovery document's `revocation_endpoint` (RFC 7009) instead; nothing is refreshed to sign out. A gateway that
+  /// advertises none predates revocation, and its refresh token lapses on its own. A refusal of either step throws
+  /// [YogabaseAuthException] and keeps the tokens, so the call can be repeated. A session holding no tokens sends nothing.
+  Future<void> signOut() async {
+    if (_accessToken.isEmpty && _refreshToken == null) return;
+    final bearer = _accessToken.isNotEmpty && _expiresAt.difference(DateTime.now()) > const Duration(minutes: 1) ? _accessToken : null;
+    final refreshToken = _refreshToken;
+    final client = _http ?? http.Client();
+    try {
+      final logout = await client.post(_gateway.replace(path: '/auth/logout'),
+          headers: bearer == null ? const {} : {'authorization': 'Bearer $bearer'}).timeout(_timeout);
+      if (logout.statusCode != 204) throw _refusal(logout);
+      final revocation = _revocationEndpoint;
+      if (bearer == null && refreshToken != null && revocation != null) {
+        final revoked = await client.post(revocation,
+            body: {'token': refreshToken, 'token_type_hint': 'refresh_token', 'client_id': _clientId}).timeout(_timeout);
+        if (revoked.statusCode != 200) {
+          final refusal = _refusal(revoked);
+          final body = _json(revoked);
+          throw YogabaseAuthException(refusal.status, body is Map<String, dynamic> && body['error'] is String ? body['error'] as String : 'token_revocation_failed',
+              'The Yogabase authorization server did not revoke the refresh token.', refusal.correlationId);
+        }
+      }
+    } finally {
+      if (_http == null) client.close();
+    }
+    _end();
+  }
 
   @override
   Future<void> authenticateRequest(RequestInformation request, [Map<String, Object>? additionalAuthenticationContext]) async {
@@ -76,9 +117,24 @@ class YogabaseSession implements AuthenticationProvider {
       'expires_in': final int seconds,
     } && final Map<String, dynamic> body
         when _isToken(token) && type.toLowerCase() == 'bearer' && seconds >= 1 && seconds <= 86400 &&
-            (body['refresh_token'] == null || _isToken(body['refresh_token']))) {
+            (body['refresh_token'] == null || _isToken(body['refresh_token'])) &&
+            (body['id_token'] == null || (body['id_token'] is String && (body['id_token'] as String).isNotEmpty))) {
+      // A refresh without an identity token continues the same user, and one naming another user is refused (OpenID
+      // Connect Core 1.0 section 12.2); like any refused refresh answer, that ends the session.
+      var userId = refresh ? _userId : null;
+      if (body['id_token'] case final String idToken) {
+        try {
+          final named = _identityTokenSubject(idToken, _issuer, _clientId, token);
+          if (userId != null && named != userId) throw _idTokenInvalid('names another user than the session it refreshes');
+          userId = named;
+        } on YogabaseAuthException {
+          if (refresh) _end();
+          rethrow;
+        }
+      }
       _accessToken = token;
       _refreshToken = body['refresh_token'] as String?;
+      _userId = userId;
       _expiresAt = DateTime.now().add(Duration(seconds: seconds));
     } else {
       if (refresh) _end(); // the 200 redeemed the refresh token that was sent: never keep it to send again
@@ -89,7 +145,85 @@ class YogabaseSession implements AuthenticationProvider {
   void _end() {
     _accessToken = '';
     _refreshToken = null;
+    _userId = null;
   }
+}
+
+// The gateway's identity token is about a kilobyte; its access token is the large one.
+const _maximumIdentityTokenLength = 64 * 1024;
+const _maximumSubjectLength = 256;
+// The hash behind an at_hash, by the identity token's signing algorithm: the asymmetric JWS algorithms only. "none" is
+// unsigned, and an HMAC would be keyed with a client secret that a public client does not have.
+final _tokenHashes = <String, Hash>{
+  for (final family in ['RS', 'PS', 'ES']) ...{'${family}256': sha256, '${family}384': sha384, '${family}512': sha512},
+};
+final _base64UrlSegment = RegExp(r'^[A-Za-z0-9_-]+$');
+
+YogabaseAuthException _idTokenInvalid(String reason) =>
+    YogabaseAuthException(502, 'id_token_invalid', 'The Yogabase authorization server returned an identity token that $reason.');
+
+// One base64url segment of a compact JWT as the JSON object it encodes, or null.
+Map<String, dynamic>? _jwtSegment(String segment) {
+  if (!_base64UrlSegment.hasMatch(segment) || segment.length % 4 == 1) return null;
+  try {
+    final value = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(segment))));
+    return value is Map<String, dynamic> ? value : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+bool _hasLoneSurrogate(String value) {
+  final units = value.codeUnits;
+  for (var index = 0; index < units.length; index++) {
+    final unit = units[index];
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (index + 1 >= units.length || units[index + 1] < 0xDC00 || units[index + 1] > 0xDFFF) return true;
+      index++;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The user id an identity token names (OpenID Connect Core 1.0 section 2), for display and correlation, never for an
+/// authorization decision: the gateway makes those from the access token, which it encrypts for itself. The token came
+/// straight from the issuer's token endpoint over this exchange's own connection, which section 3.1.3.7 accepts in place
+/// of checking its signature, and this client holds no keys, so the signature is not checked. What ties it to this
+/// client and exchange is checked, as the .NET client checks it: a compact JWS under an asymmetric algorithm, the
+/// discovered issuer exactly, this client in `aud` and as `azp` when present (required with several audiences), a
+/// bounded, trimmed `sub`, and, when it carries one, an `at_hash` of the access token beside it. Its times are not
+/// compared with this device's clock.
+String _identityTokenSubject(String idToken, String? issuer, String clientId, String accessToken) {
+  final parts = idToken.length <= _maximumIdentityTokenLength ? idToken.split('.') : const <String>[];
+  if (parts.length != 3 || parts.any((part) => part.isEmpty)) throw _idTokenInvalid('is not a signed JWT of a bounded size');
+  final header = _jwtSegment(parts[0]), claims = _jwtSegment(parts[1]);
+  if (header == null || claims == null) throw _idTokenInvalid('is not readable');
+  final hash = header['alg'] is String ? _tokenHashes[header['alg']] : null;
+  if (hash == null) throw _idTokenInvalid('is not signed with an asymmetric algorithm');
+  if (issuer == null || claims['iss'] != issuer) throw _idTokenInvalid('names another issuer');
+  final audience = claims['aud'];
+  final audiences = audience is String
+      ? [audience]
+      : audience is List && audience.every((item) => item is String)
+          ? audience.cast<String>()
+          : const <String>[];
+  final hasAuthorizedParty = claims.containsKey('azp');
+  if (!audiences.contains(clientId) || (audiences.length > 1 && !hasAuthorizedParty) || (hasAuthorizedParty && claims['azp'] != clientId)) {
+    throw _idTokenInvalid('was not issued to this client');
+  }
+  final subject = claims['sub'];
+  if (subject is! String || subject.trim().isEmpty || subject.length > _maximumSubjectLength || subject != subject.trim() || _hasLoneSurrogate(subject)) {
+    throw _idTokenInvalid('names no usable user id');
+  }
+  if (claims.containsKey('at_hash')) {
+    final digest = hash.convert(ascii.encode(accessToken)).bytes;
+    if (claims['at_hash'] != base64Url.encode(digest.sublist(0, digest.length ~/ 2)).replaceAll('=', '')) {
+      throw _idTokenInvalid('belongs to another access token');
+    }
+  }
+  return subject;
 }
 
 // An access or refresh token as RFC 6749 appendix A writes one: printable ASCII, so a header and a form can carry it.
@@ -101,9 +235,11 @@ bool _isToken(Object? value) => value is String && _token.hasMatch(value);
 /// gateway's https origin. Not for Flutter web: a browser hides the redirect and sets no `Cookie`.
 ///
 /// Every refusal is a [YogabaseAuthException] with the gateway's code: `invalid_credentials` (401: a wrong
-/// password and an unknown, unconfirmed or locked account alike), `mfa_enrollment_required` (403),
-/// `authentication_rate_limited` (429), and `mfa_required` (202) for an account with MFA when no [mfaCode]
-/// is given: call again with the authenticator code. Also `interactive_login_required` (401, no cookie),
+/// password and an unknown, unconfirmed or locked account alike), `credentials_required` (400: no address or
+/// password), `mfa_enrollment_required` (403), `authentication_rate_limited` (429), and `mfa_required` (202) for an
+/// account with MFA when neither [mfaCode] nor [recoveryCode] is given: call again with the authenticator code, or
+/// with one unused recovery code for a user who lost the authenticator (`400 recovery_code_invalid`,
+/// `401 mfa_challenge_missing`; an account without MFA signs in without spending it). Also `interactive_login_required` (401, no cookie),
 /// an OAuth error such as `invalid_grant`, `oidc_discovery_invalid` (an endpoint on another origin, and no
 /// password is sent), and `authorization_response_invalid` or `authorization_redirect_mismatch` for a
 /// redirect that is not this call's, after which no token is requested.
@@ -113,12 +249,21 @@ Future<YogabaseSession> signInWithPassword(
   String email,
   String password, {
   String? mfaCode,
+  String? recoveryCode,
   http.Client? httpClient,
 }) async {
   _requireOrigin(gateway);
+  if (mfaCode != null && recoveryCode != null) throw ArgumentError('pass mfaCode or recoveryCode, not both');
+  if (recoveryCode != null && (recoveryCode.isEmpty || recoveryCode.length > 256 || recoveryCode != recoveryCode.trim())) {
+    throw ArgumentError.value(recoveryCode, 'recoveryCode', 'must be 1 to 256 characters with no surrounding white space');
+  }
   return _signIn(gateway, publishableKey, httpClient, {}, (call) async {
     var login = await call('POST', gateway.replace(path: '/auth/login'), {'email': email, 'password': password});
-    if (login.statusCode == 202) login = await _verifyMfa(call, gateway, mfaCode);
+    if (login.statusCode == 202) {
+      login = recoveryCode != null
+          ? await call('POST', gateway.replace(path: '/auth/mfa/recovery/use'), {'code': recoveryCode})
+          : await _verifyMfa(call, gateway, mfaCode);
+    }
     if (login.statusCode != 204) throw _refusal(login);
   });
 }
@@ -238,8 +383,15 @@ Future<YogabaseSession> _signIn(
       _ => throw unusable('a client configuration without the sign-in members'),
     };
     final registered = parse(redirect);
-    final (authorizeUrl, tokenUrl) = switch (await read(own(discoveryUrl))) {
-      {'authorization_endpoint': final String authorize, 'token_endpoint': final String token} => (own(authorize), own(token)),
+    // The issuer is what an identity token's iss must equal exactly; a gateway from before 2026-11-25 advertises no
+    // revocation endpoint. Either, when present, is held like the two endpoints the code flow calls.
+    final (authorizeUrl, tokenUrl, issuer, revocationUrl) = switch (await read(own(discoveryUrl))) {
+      {'authorization_endpoint': final String authorize, 'token_endpoint': final String token} && final Map<String, dynamic> document => (
+          own(authorize),
+          own(token),
+          switch (document['issuer']) { null => null, final String issuer when issuer.isNotEmpty => issuer, _ => throw unusable('an issuer that is not a string') },
+          switch (document['revocation_endpoint']) { null => null, final String revoke => own(revoke), _ => throw unusable('a revocation endpoint that is not a string') },
+        ),
       _ => throw unusable('a discovery document without its endpoints'),
     };
 
@@ -254,7 +406,7 @@ Future<YogabaseSession> _signIn(
     if (authorize.statusCode != 302 || location == null) throw _refusal(authorize); // no cookie: 401 interactive_login_required
     final code = _authorizationCode(registered, registered.resolveUri(parse(location)), state);
 
-    final session = YogabaseSession._(gateway, projectId, clientId, tokenUrl, httpClient);
+    final session = YogabaseSession._(gateway, projectId, clientId, tokenUrl, httpClient, issuer, revocationUrl);
     await session._exchange({'grant_type': 'authorization_code', 'code': code, 'redirect_uri': redirect, 'code_verifier': verifier});
     return session;
   } finally {
