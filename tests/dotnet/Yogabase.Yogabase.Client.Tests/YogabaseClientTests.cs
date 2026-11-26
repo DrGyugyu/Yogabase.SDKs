@@ -283,7 +283,9 @@ public sealed partial class YogabaseClientTests
                 "/auth/mfa/recovery/use",
             ],
             observed.Select(item => item.Path));
-        Assert.All(observed, item => Assert.Null(item.Authorization));
+        // Only the sign-out carries the session's bearer, so that the gateway revokes the session it belongs to.
+        Assert.Equal(new AuthenticationHeaderValue("Bearer", "access-token"), observed[2].Authorization);
+        Assert.All(observed.Where((_, index) => index != 2), item => Assert.Null(item.Authorization));
         Assert.Contains("\"invitationToken\":\"invitation-token\"", observed[0].Body, StringComparison.Ordinal);
         Assert.Contains("\"userId\":\"66666666-6666-4666-8666-666666666666\"", observed[3].Body, StringComparison.Ordinal);
     }

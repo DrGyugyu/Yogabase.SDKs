@@ -269,16 +269,62 @@ public interface IYogabaseAuth
     /// refreshed through the configured OIDC authority when a refresh token is available.
     /// </summary>
     Task<YogabaseSession?> GetValidSessionAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Creates an account. Besides the refusals of a bad request (<c>400</c>), an existing account
+    /// (<c>409 account_exists</c>), invite-only sign-up (<c>403 invitation_required</c>) and a project with no
+    /// e-mail transport (<c>503 authentication_email_unavailable</c>), sign-up shares the credential routes'
+    /// attempt budget per caller address: past it the gateway answers <c>429 authentication_rate_limited</c> having
+    /// created and mailed nothing.
+    /// </summary>
     Task SignUpAsync(string email, string password, string? invitationToken = null, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Verifies the password for the identity cookie. A body without an address or password is
+    /// <c>400 credentials_required</c>; this client refuses an empty one before sending it.
+    /// </summary>
     Task<YogabaseInteractiveSignInOutcome> LoginAsync(string email, string password, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Signs out at the gateway and then clears the stored session. The request carries the session's access token
+    /// as a bearer, which revokes the authorization the session's tokens belong to, so its refresh token is refused
+    /// from then on; the user's sessions on other devices go on. When the access token is within a minute of its
+    /// expiry it is not sent, and the refresh token is revoked at the discovery document's revocation endpoint
+    /// (RFC 7009) instead; a gateway that advertises none predates revocation, and its refresh token lapses on its
+    /// own. A refusal of either step throws and keeps the stored session, so the call can be repeated.
+    /// </summary>
     Task LogoutAsync(CancellationToken cancellationToken = default);
     Task ConfirmEmailAsync(Guid userId, string token, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Asks for a password-reset link. The gateway answers the same whether or not the address has an account or
+    /// the request was throttled; it refuses a project with no e-mail transport as
+    /// <c>503 authentication_email_unavailable</c> and a body without an address as <c>400 credentials_required</c>.
+    /// </summary>
     Task RequestPasswordResetAsync(string email, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Sets a new password from the reset link. A completed reset also confirms the address and ends every refresh
+    /// token the user holds, on every device: a session's next refresh is <c>invalid_grant</c> and ends it.
+    /// </summary>
     Task CompletePasswordResetAsync(Guid userId, string token, string password, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Returns an authenticator enrolment key. Setup changes the account's security stamp, which ends every refresh
+    /// token the user holds; <see cref="ConfirmMfaAsync"/> renews this client's session.
+    /// </summary>
     Task<YogabaseMfaSetupResult> SetupMfaAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Confirms the authenticator with a code from it. The confirmation ends every refresh token the user holds, on
+    /// every device (their next refresh is <c>invalid_grant</c>, which ends that session); when this client held a
+    /// session at setup or holds one now, it then gets new tokens with the identity cookie the gateway re-issued,
+    /// as a sign-in does, and stores them. A refusal of that renewal throws although the authenticator is enrolled;
+    /// the user signs in again.
+    /// </summary>
     Task ConfirmMfaAsync(string code, CancellationToken cancellationToken = default);
     Task VerifyMfaAsync(string code, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<string>> RegenerateRecoveryCodesAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Completes a sign-in that answered <c>mfa_required</c> with one unused recovery code in place of the
+    /// authenticator code, which establishes the identity cookie; <see cref="SignInWithRecoveryCodeAsync"/> does
+    /// this and gets the tokens. Each code works once: <c>400 recovery_code_invalid</c> for a used, wrong or missing
+    /// code, <c>401 mfa_challenge_missing</c> without a challenge (or when the account was locked out or lost its
+    /// confirmation since), <c>429 authentication_rate_limited</c> past the attempt budget.
+    /// </summary>
     Task UseRecoveryCodeAsync(string code, CancellationToken cancellationToken = default);
     /// <summary>
     /// Starts sign-in with a provider the project configured (<c>google</c>, <c>microsoft</c>, <c>apple</c>, under the
@@ -310,6 +356,13 @@ public interface IYogabaseAuth
     /// and no <paramref name="mfaCode"/> was passed; call again with the authenticator code.
     /// </summary>
     Task<YogabaseSession> SignInWithPasswordAsync(string email, string password, string? mfaCode = null, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Signs in as <see cref="SignInWithPasswordAsync"/> does, completing an account's second factor with one
+    /// unused recovery code (for a user who lost the authenticator) instead of an authenticator code; an account
+    /// without MFA signs in without spending it. The refusals of <see cref="UseRecoveryCodeAsync"/> are added to
+    /// those of the password sign-in.
+    /// </summary>
+    Task<YogabaseSession> SignInWithRecoveryCodeAsync(string email, string password, string recoveryCode, CancellationToken cancellationToken = default);
     Task<YogabaseSession> RefreshAsync(CancellationToken cancellationToken = default);
     Task ClearLocalSessionAsync(CancellationToken cancellationToken = default);
 }

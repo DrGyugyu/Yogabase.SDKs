@@ -26,6 +26,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
     private YogabaseHttpTransport? transport;
     private OidcEndpoints? endpoints;
     private long sessionGeneration;
+    private int renewAfterEnrolment; // 1 once a setup began while a session was held
 
     internal YogabaseAuthClient(
         YogabaseClientConfiguration configuration,
@@ -108,16 +109,74 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         throw new InvalidOperationException("The authentication response was not handled.");
     }
 
+    // Signing out ends the session at the gateway, not only here: /auth/logout clears the identity cookie, and
+    // carrying the session's access token as a bearer also revokes the authorization its tokens belong to, so the
+    // refresh token is refused from then on (other devices stay signed in). An access token too close to its expiry
+    // to be accepted is not sent; the refresh token is revoked at the discovery document's revocation endpoint
+    // (RFC 7009) instead. Nothing is refreshed to sign out. The stored session is cleared only once the gateway has
+    // accepted both, so a failed sign-out can be repeated.
     public async Task LogoutAsync(CancellationToken cancellationToken = default)
     {
         YogabaseClient.EnsureCapability(configuration, "auth");
-        using var response = await RequireTransport().SendAsync(
+        var held = await store.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var bearer = held is not null
+            && !string.IsNullOrEmpty(held.AccessToken)
+            && held.ExpiresAt > DateTimeOffset.UtcNow + RefreshSkew
+                ? held.AccessToken
+                : null;
+        using (await RequireTransport().SendAsync(
             HttpMethod.Post,
             YogabaseRoutes.AuthLogout,
             body: null,
             authenticated: false,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            configure: bearer is null
+                ? null
+                : request => request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer))
+            .ConfigureAwait(false))
+        {
+        }
+
+        if (bearer is null && !string.IsNullOrEmpty(held?.RefreshToken))
+        {
+            await RevokeRefreshTokenAsync(held!.RefreshToken!, cancellationToken).ConfigureAwait(false);
+        }
+
         await ClearLocalSessionAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    // RFC 7009 revocation of a refresh token by this public client. A gateway that advertises no revocation endpoint
+    // predates it: its refresh token cannot be revoked and lapses on its own.
+    private async Task RevokeRefreshTokenAsync(string refreshToken, CancellationToken cancellationToken)
+    {
+        var oidc = await GetEndpointsAsync(cancellationToken).ConfigureAwait(false);
+        if (oidc.RevocationEndpoint is null)
+        {
+            return;
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, oidc.RevocationEndpoint)
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["token"] = refreshToken,
+                ["token_type_hint"] = "refresh_token",
+                ["client_id"] = configuration.OidcPublicClientId,
+            }),
+        };
+        using var response = await RequireTransport().SendExternalAsync(request, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var code = "token_revocation_failed";
+            var message = "The Yogabase authorization server did not revoke the refresh token.";
+            var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            if (payload is not null)
+            {
+                TryReadOAuthError(payload, ref code, ref message);
+            }
+
+            throw new YogabaseApiException((int)response.StatusCode, code, message);
+        }
     }
 
     public async Task ConfirmEmailAsync(
@@ -172,6 +231,13 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         CancellationToken cancellationToken = default)
     {
         YogabaseClient.EnsureCapability(configuration, "auth");
+        // Setup changes the account's security stamp, which ends every refresh token the user holds; the confirmation
+        // renews the session this client holds now, even if a refresh in between has already ended it.
+        if (await store.LoadAsync(cancellationToken).ConfigureAwait(false) is not null)
+        {
+            Volatile.Write(ref renewAfterEnrolment, 1);
+        }
+
         var response = await RequireTransport().SendAsync(
             HttpMethod.Post,
             YogabaseRoutes.AuthMfaSetup,
@@ -184,8 +250,20 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         return result;
     }
 
-    public Task ConfirmMfaAsync(string code, CancellationToken cancellationToken = default) =>
-        SendMfaCodeAsync(YogabaseRoutes.AuthMfaConfirm, code, cancellationToken);
+    // Confirming an authenticator changes the account's security stamp, so every refresh token issued before it is
+    // refused (invalid_grant) on every device. The gateway re-issues this client's identity cookie, so a client that
+    // held a session gets new tokens with it at once, as a sign-in does; one that held none (an enrolment the project
+    // required at sign-in) signs in again, now with a second factor.
+    public async Task ConfirmMfaAsync(string code, CancellationToken cancellationToken = default)
+    {
+        await SendMfaCodeAsync(YogabaseRoutes.AuthMfaConfirm, code, cancellationToken).ConfigureAwait(false);
+        var renew = Interlocked.Exchange(ref renewAfterEnrolment, 0) == 1
+            || await store.LoadAsync(cancellationToken).ConfigureAwait(false) is not null;
+        if (renew)
+        {
+            await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task VerifyMfaAsync(string code, CancellationToken cancellationToken = default) =>
         SendMfaCodeAsync(YogabaseRoutes.AuthMfaVerify, code, cancellationToken);
@@ -355,6 +433,22 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 throw new YogabaseApiException(202, "mfa_required", "Complete the second authentication factor: pass mfaCode.");
             }
             await VerifyMfaAsync(mfaCode, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<YogabaseSession> SignInWithRecoveryCodeAsync(
+        string email,
+        string password,
+        string recoveryCode,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateRequiredBoundedValue(recoveryCode, 256, nameof(recoveryCode));
+        if (await LoginAsync(email, password, cancellationToken).ConfigureAwait(false)
+            == YogabaseInteractiveSignInOutcome.MfaRequired)
+        {
+            await UseRecoveryCodeAsync(recoveryCode, cancellationToken).ConfigureAwait(false);
         }
 
         return await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
@@ -617,6 +711,9 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             var issuer = new Uri(issuerIdentifier, UriKind.Absolute);
             var authorization = new Uri(RequiredString(root, "authorization_endpoint"), UriKind.Absolute);
             var token = new Uri(RequiredString(root, "token_endpoint"), UriKind.Absolute);
+            var revocation = root.TryGetProperty("revocation_endpoint", out _)
+                ? new Uri(RequiredString(root, "revocation_endpoint"), UriKind.Absolute)
+                : null;
             if (!string.Equals(issuer.AbsoluteUri.TrimEnd('/'), configuration.OidcAuthority.TrimEnd('/'), StringComparison.Ordinal)
                 || !SameOrigin(issuer, authorization)
                 || !SameOrigin(issuer, token)
@@ -628,12 +725,18 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 || !string.IsNullOrEmpty(token.Query)
                 || !string.IsNullOrEmpty(token.Fragment)
                 || !string.Equals(token.AbsolutePath, YogabaseRoutes.OidcTokenPath, StringComparison.Ordinal)
+                || revocation is not null
+                    && (!SameOrigin(issuer, revocation)
+                        || !string.IsNullOrEmpty(revocation.UserInfo)
+                        || !string.IsNullOrEmpty(revocation.Query)
+                        || !string.IsNullOrEmpty(revocation.Fragment)
+                        || !string.Equals(revocation.AbsolutePath, YogabaseRoutes.OidcRevocationPath, StringComparison.Ordinal))
                 || issuer.Scheme != Uri.UriSchemeHttps && !(options.AllowInsecureLoopback && issuer.IsLoopback))
             {
                 throw new JsonException();
             }
 
-            endpoints = new OidcEndpoints(issuerIdentifier, authorization, token);
+            endpoints = new OidcEndpoints(issuerIdentifier, authorization, token, revocation);
             return endpoints;
         }
         catch (Exception exception) when (exception is JsonException or UriFormatException or InvalidOperationException)
@@ -1035,17 +1138,20 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
     private sealed class OidcEndpoints
     {
-        internal OidcEndpoints(string issuer, Uri authorizationEndpoint, Uri tokenEndpoint)
+        internal OidcEndpoints(string issuer, Uri authorizationEndpoint, Uri tokenEndpoint, Uri? revocationEndpoint)
         {
             Issuer = issuer;
             AuthorizationEndpoint = authorizationEndpoint;
             TokenEndpoint = tokenEndpoint;
+            RevocationEndpoint = revocationEndpoint;
         }
 
         // The discovery document's issuer identifier, verbatim: an identity token's iss must equal it exactly.
         internal string Issuer { get; }
         internal Uri AuthorizationEndpoint { get; }
         internal Uri TokenEndpoint { get; }
+        // Null for a gateway that advertises none.
+        internal Uri? RevocationEndpoint { get; }
     }
 
     private sealed class ExternalStartResponse

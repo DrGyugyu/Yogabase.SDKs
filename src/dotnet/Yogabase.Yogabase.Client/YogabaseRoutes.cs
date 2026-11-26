@@ -82,6 +82,11 @@ public static class YogabaseRoutes
     public const string OidcAuthorizePath = "/connect/authorize";
     /// <summary>The only token endpoint path the bootstrap document may name.</summary>
     public const string OidcTokenPath = "/connect/token";
+    /// <summary>
+    /// The only revocation endpoint path (RFC 7009) the discovery document may name. A gateway from before
+    /// 2026-11-25 names none.
+    /// </summary>
+    public const string OidcRevocationPath = "/connect/revoke";
 
     /// <summary>Mediated object storage.</summary>
     public const string StorageObjectTemplate = "v1/storage/objects/{key}";
