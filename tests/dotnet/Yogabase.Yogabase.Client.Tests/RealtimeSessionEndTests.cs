@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Protocol;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Yogabase.Yogabase;
@@ -12,14 +13,16 @@ using Yogabase.Yogabase;
 namespace Yogabase.Tests;
 
 /// <summary>
-/// The client contract's <c>x-yogabase-realtime.authenticationExpiry</c> (mirrored 2026-11-26, SHA-256
-/// <c>d2240aac…</c>): a connection whose session is ended is closed at its next hub call, and
-/// otherwise within 30 seconds, and a reconnect with that session's token is refused with
+/// The client contract's <c>x-yogabase-realtime.authenticationExpiry</c> (mirrored 2026-11-27, SHA-256
+/// <c>7c783196…</c>): a connection whose session is ended is closed at its next hub call, and
+/// otherwise within 30 seconds, by SignalR's close message with the error
+/// <c>invalid_token: The session of this connection has ended.</c> and no reconnect allowed, which
+/// also fails a call still pending on it; and a reconnect with that session's token is refused with
 /// <c>401 invalid_token</c>. Driven against a real SignalR hub on loopback that does what the
 /// product's realtime gateway does then: it answers the negotiation <c>401</c> with
-/// <c>WWW-Authenticate: Bearer error="invalid_token"</c>, and refuses a hub call with the
-/// <see cref="HubException"/> <c>invalid_token: ...</c> before closing the connection. The client
-/// must name that as the session ended, and must not go on reconnecting.
+/// <c>WWW-Authenticate: Bearer error="invalid_token"</c>, and writes that close message and aborts
+/// the connection, at a hub call (which it does not run) or at its sweep. The client must name that
+/// as the session ended, and must not reconnect.
 /// </summary>
 public sealed class RealtimeSessionEndTests
 {
@@ -70,10 +73,12 @@ public sealed class RealtimeSessionEndTests
         await hub.WaitForCallAsync("Subscribe:scores", 3, Wait);
     }
 
-    [Fact]
-    public async Task AHubCallOfAnEndedSessionThrowsSessionEndedAndTheConnectionCloses()
+    [Theory]
+    [InlineData(EndedCallAnswer.CloseMessage)]
+    [InlineData(EndedCallAnswer.HubRefusal)]
+    public async Task AHubCallOfAnEndedSessionThrowsSessionEndedAndTheConnectionCloses(EndedCallAnswer answer)
     {
-        await using var hub = await SessionHubHost.StartAsync();
+        await using var hub = await SessionHubHost.StartAsync(endedCallAnswer: answer);
         await using var client = hub.Client();
         var closed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.Realtime.Closed += exception =>
@@ -88,17 +93,108 @@ public sealed class RealtimeSessionEndTests
             () => client.Realtime.GetPresenceAsync("lobby", TestContext.Current.CancellationToken));
         Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (get.StatusCode, get.Code));
 
-        // The gateway closes the connection, naming no error and allowing no reconnect; were a
-        // reconnect tried, its refusal would be named as the session ended.
         var closedWith = await closed.Task.WaitAsync(Wait, TestContext.Current.CancellationToken);
-        Assert.True(
-            closedWith is null or YogabaseApiException { StatusCode: 401, Code: YogabaseRealtimeErrors.SessionEnded },
-            closedWith?.ToString());
+        if (answer == EndedCallAnswer.CloseMessage)
+        {
+            // The gateway's close names the session as ended and allows no reconnect.
+            var ended = Assert.IsType<YogabaseApiException>(closedWith);
+            Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (ended.StatusCode, ended.Code));
+        }
+        else
+        {
+            // An earlier gateway refused the call and then dropped the transport; were a reconnect
+            // tried, its refusal would be named as the session ended.
+            Assert.True(
+                closedWith is null or YogabaseApiException { StatusCode: 401, Code: YogabaseRealtimeErrors.SessionEnded },
+                closedWith?.ToString());
+        }
         Assert.False(client.Realtime.IsConnected);
 
         var track = await Assert.ThrowsAsync<YogabaseApiException>(
             () => client.Realtime.TrackPresenceAsync("lobby", TestContext.Current.CancellationToken));
         Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (track.StatusCode, track.Code));
+    }
+
+    [Theory]
+    [InlineData(false)] // the product's gateway: no reconnect allowed
+    [InlineData(true)] // a close that allowed one is not reconnected either
+    public async Task TheGatewaysCloseOfAnEndedSessionRaisesClosedAsSessionEndedAndIsNeverReconnected(bool allowReconnect)
+    {
+        await using var hub = await SessionHubHost.StartAsync();
+        await using var client = hub.Client();
+        var closed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Realtime.Closed += exception =>
+        {
+            closed.TrySetResult(exception);
+            return Task.CompletedTask;
+        };
+        await using var subscription = await client.Realtime.SubscribeAsync("scores", TestContext.Current.CancellationToken);
+        await hub.WaitForCallAsync("Subscribe:scores", 1, Wait);
+        Assert.Equal(1, hub.Negotiations);
+
+        // The session ends with no hub call in flight: the gateway's sweep closes the connection.
+        hub.EndSession();
+        Assert.Equal(1, await hub.CloseEndedConnectionsAsync(allowReconnect));
+        var exception = await closed.Task.WaitAsync(Wait, TestContext.Current.CancellationToken);
+
+        var ended = Assert.IsType<YogabaseApiException>(exception);
+        Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (ended.StatusCode, ended.Code));
+        Assert.False(client.Realtime.IsConnected);
+
+        // Past the schedule's first two waits (0 and 2 seconds), nothing tried to reconnect.
+        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        Assert.Equal(1, hub.Negotiations);
+
+        hub.StartSession();
+        await client.Realtime.ConnectAsync(TestContext.Current.CancellationToken);
+        Assert.True(client.Realtime.IsConnected);
+        await hub.WaitForCallAsync("Subscribe:scores", 2, Wait);
+    }
+
+    [Fact]
+    public async Task ACallPendingWhenTheGatewayClosesAnEndedSessionThrowsSessionEnded()
+    {
+        await using var hub = await SessionHubHost.StartAsync();
+        await using var client = hub.Client();
+        var closed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Realtime.Closed += exception =>
+        {
+            closed.TrySetResult(exception);
+            return Task.CompletedTask;
+        };
+        await client.Realtime.ConnectAsync(TestContext.Current.CancellationToken);
+
+        // The hub holds this call unanswered until the connection is aborted.
+        var pending = client.Realtime.GetPresenceAsync(SessionHub.HeldTopic, TestContext.Current.CancellationToken);
+        await hub.WaitForCallAsync($"GetPresence:{SessionHub.HeldTopic}", 1, Wait);
+        hub.EndSession();
+        Assert.Equal(1, await hub.CloseEndedConnectionsAsync(allowReconnect: false));
+
+        var get = await Assert.ThrowsAsync<YogabaseApiException>(() => pending).WaitAsync(Wait, TestContext.Current.CancellationToken);
+        Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (get.StatusCode, get.Code));
+        var ended = Assert.IsType<YogabaseApiException>(await closed.Task.WaitAsync(Wait, TestContext.Current.CancellationToken));
+        Assert.Equal((401, YogabaseRealtimeErrors.SessionEnded), (ended.StatusCode, ended.Code));
+        Assert.Equal(1, hub.Negotiations);
+    }
+
+    [Fact]
+    public async Task ACloseWithAnotherErrorIsNotCalledSessionEnded()
+    {
+        await using var hub = await SessionHubHost.StartAsync();
+        await using var client = hub.Client();
+        var closed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Realtime.Closed += exception =>
+        {
+            closed.TrySetResult(exception);
+            return Task.CompletedTask;
+        };
+        await client.Realtime.ConnectAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, await hub.CloseConnectionsAsync("server_shutting_down: The gateway is stopping.", allowReconnect: false));
+
+        var exception = await closed.Task.WaitAsync(Wait, TestContext.Current.CancellationToken);
+        var hubError = Assert.IsType<HubException>(exception);
+        Assert.Contains("server_shutting_down", hubError.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -179,13 +275,28 @@ public sealed class RealtimeSessionEndTests
 
     internal sealed record PresenceSnapshot(string Topic, IReadOnlyList<PresenceMember> Members, bool Truncated);
 
+    /// <summary>How the loopback hub answers a hub call of an ended session.</summary>
+    public enum EndedCallAnswer
+    {
+        /// <summary>As the product's gateway does since 2026-11-26: the close message, and the call is not run.</summary>
+        CloseMessage,
+
+        /// <summary>As an earlier gateway build did: the call refused with a <see cref="HubException"/>, then the transport aborted.</summary>
+        HubRefusal,
+    }
+
     internal sealed class SessionHubState
     {
+        /// <summary>The product's <c>RealtimeSessionGuard.EndedCloseError</c>.</summary>
+        public const string EndedCloseError = "invalid_token: The session of this connection has ended.";
+
         private int ended;
         private int negotiations;
 
         public ConcurrentQueue<string> Calls { get; } = new();
         public ConcurrentDictionary<string, HubCallerContext> Connections { get; } = new();
+        public ConcurrentDictionary<string, HubConnectionContext> HubConnections { get; } = new();
+        public EndedCallAnswer EndedCallAnswer { get; init; } = EndedCallAnswer.CloseMessage;
         public int RefusalStatus { get; init; } = StatusCodes.Status401Unauthorized;
         public bool Ended => Volatile.Read(ref ended) == 1;
         public int Negotiations => Volatile.Read(ref negotiations);
@@ -194,9 +305,26 @@ public sealed class RealtimeSessionEndTests
     }
 
     /// <summary>
-    /// The product's session check before every hub method: an ended session's call is refused with
-    /// <c>invalid_token</c> and its connection closed. (The product closes it as it refuses; here
-    /// the close follows the refusal by a moment, so the test sees the refusal every time.)
+    /// Writes the product's ended-session close message (<c>new CloseMessage(EndedCloseError,
+    /// allowReconnect)</c>, as <c>RealtimeSessionGuard.CloseAsync</c> does) and aborts the connection.
+    /// </summary>
+    internal static async Task CloseAsync(HubConnectionContext connection, string error, bool allowReconnect)
+    {
+        try
+        {
+            await connection.WriteAsync(new CloseMessage(error, allowReconnect), CancellationToken.None);
+        }
+        finally
+        {
+            connection.Abort();
+        }
+    }
+
+    /// <summary>
+    /// The product's session check before every hub method. An ended session's call is not run: the
+    /// connection is sent the close message and aborted, and the call gets no completion, as the
+    /// product's <c>RealtimeSessionHubFilter</c> does; or, for <see cref="EndedCallAnswer.HubRefusal"/>,
+    /// refused with <c>invalid_token</c> and the transport aborted a moment later.
     /// </summary>
     internal sealed class SessionFilter(SessionHubState state) : IHubFilter
     {
@@ -210,12 +338,39 @@ public sealed class RealtimeSessionEndTests
             }
 
             var connection = invocationContext.Context;
+            if (state.EndedCallAnswer == EndedCallAnswer.CloseMessage)
+            {
+                await CloseAsync(state.HubConnections[connection.ConnectionId], SessionHubState.EndedCloseError, allowReconnect: false);
+                return null;
+            }
+
             _ = Task.Run(async () =>
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(200));
                 connection.Abort();
             });
-            throw new HubException("invalid_token: The session of this connection has ended.");
+            throw new HubException(SessionHubState.EndedCloseError);
+        }
+    }
+
+    /// <summary>
+    /// Hands the hub's connections to the test as SignalR connects them, as the product's lifetime
+    /// manager hands them to its session guard, so it can write a close message to one.
+    /// </summary>
+    internal sealed class TrackingLifetimeManager(
+        SessionHubState state,
+        ILogger<DefaultHubLifetimeManager<SessionHub>> logger) : DefaultHubLifetimeManager<SessionHub>(logger)
+    {
+        public override Task OnConnectedAsync(HubConnectionContext connection)
+        {
+            state.HubConnections[connection.ConnectionId] = connection;
+            return base.OnConnectedAsync(connection);
+        }
+
+        public override Task OnDisconnectedAsync(HubConnectionContext connection)
+        {
+            state.HubConnections.TryRemove(connection.ConnectionId, out _);
+            return base.OnDisconnectedAsync(connection);
         }
     }
 
@@ -251,10 +406,17 @@ public sealed class RealtimeSessionEndTests
             return Groups.AddToGroupAsync(Context.ConnectionId, topic);
         }
 
-        public Task<PresenceSnapshot> GetPresence(string topic)
+        /// <summary>A topic whose snapshot the hub does not answer until the connection is aborted.</summary>
+        public const string HeldTopic = "held";
+
+        public async Task<PresenceSnapshot> GetPresence(string topic)
         {
             state.Calls.Enqueue($"GetPresence:{topic}");
-            return Task.FromResult(new PresenceSnapshot(topic, [new PresenceMember("user-1", 1)], false));
+            if (topic == HeldTopic)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, Context.ConnectionAborted);
+            }
+            return new PresenceSnapshot(topic, [new PresenceMember("user-1", 1)], false);
         }
     }
 
@@ -274,15 +436,18 @@ public sealed class RealtimeSessionEndTests
 
         public int Negotiations => state.Negotiations;
 
-        public static async Task<SessionHubHost> StartAsync(int refusalStatus = StatusCodes.Status401Unauthorized)
+        public static async Task<SessionHubHost> StartAsync(
+            int refusalStatus = StatusCodes.Status401Unauthorized,
+            EndedCallAnswer endedCallAnswer = EndedCallAnswer.CloseMessage)
         {
-            var state = new SessionHubState { RefusalStatus = refusalStatus };
+            var state = new SessionHubState { RefusalStatus = refusalStatus, EndedCallAnswer = endedCallAnswer };
             var builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             builder.Logging.ClearProviders();
             builder.Services.AddSingleton(state);
             builder.Services.AddSignalR(options => options.AddFilter<SessionFilter>());
             builder.Services.AddSingleton<SessionFilter>();
+            builder.Services.AddSingleton<HubLifetimeManager<SessionHub>, TrackingLifetimeManager>();
             var application = builder.Build();
             application.Use(async (context, next) =>
             {
@@ -316,6 +481,24 @@ public sealed class RealtimeSessionEndTests
         public void EndSession() => state.SetEnded(true);
 
         public void StartSession() => state.SetEnded(false);
+
+        /// <summary>
+        /// The gateway's sweep of an ended session's connections: each is sent the ended-session close
+        /// message and aborted. Returns how many there were.
+        /// </summary>
+        public Task<int> CloseEndedConnectionsAsync(bool allowReconnect) =>
+            CloseConnectionsAsync(SessionHubState.EndedCloseError, allowReconnect);
+
+        /// <summary>Sends each connection a close message with this error, and aborts it.</summary>
+        public async Task<int> CloseConnectionsAsync(string error, bool allowReconnect)
+        {
+            var connections = state.HubConnections.Values.ToArray();
+            foreach (var connection in connections)
+            {
+                await CloseAsync(connection, error, allowReconnect);
+            }
+            return connections.Length;
+        }
 
         /// <summary>Cuts each connection's transport without a close message, as a network fault does, so the client reconnects.</summary>
         public void DropTransports()

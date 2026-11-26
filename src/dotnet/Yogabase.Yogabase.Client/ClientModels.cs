@@ -664,7 +664,9 @@ public static class YogabaseRealtimeErrors
     /// <c>invalid_token</c>. The session ended (a sign-out, a completed password reset, an
     /// authenticator enrolment, or an administrator's MFA reset, disable or delete of the account),
     /// so no reconnect with it can succeed: sign in again, then connect. The gateway closes an open
-    /// connection of an ended session at its next hub call, and otherwise within 30 seconds.
+    /// connection of an ended session at its next hub call, and otherwise within 30 seconds, with
+    /// SignalR's close message carrying the error <c>invalid_token: The session of this connection
+    /// has ended.</c> and no reconnect allowed; the client reports that close as this refusal too.
     /// </summary>
     public const string SessionEnded = "invalid_token";
 }
@@ -680,12 +682,14 @@ public interface IYogabaseRealtime
     /// <summary>
     /// The connection closed and will not reconnect by itself. The argument is <see langword="null"/>
     /// after <see cref="DisconnectAsync"/> and when the gateway closed the connection without naming an
-    /// error (it does that to a connection whose session ended, at its next hub call or within 30
-    /// seconds; the next <see cref="ConnectAsync"/> then says which it was). It is a
-    /// <see cref="YogabaseApiException"/> with <see cref="YogabaseRealtimeErrors.SessionEnded"/> (401)
-    /// when a reconnect was refused because the session ended: the client stops reconnecting at
-    /// that refusal instead of trying again. Otherwise it is the error the connection closed with,
-    /// after the automatic reconnects (at 0, 2, 10 and 30 seconds) were spent.
+    /// error. It is a <see cref="YogabaseApiException"/> with
+    /// <see cref="YogabaseRealtimeErrors.SessionEnded"/> (401) when the gateway closed the connection
+    /// because its session ended (SignalR's close message with the error
+    /// <c>invalid_token: The session of this connection has ended.</c>, at the session's next hub call
+    /// or within 30 seconds; a call still pending throws the same) and when a reconnect was refused
+    /// because the session ended: the client does not reconnect after that close, and stops
+    /// reconnecting at that refusal instead of trying again. Otherwise it is the error the
+    /// connection closed with, after the automatic reconnects (at 0, 2, 10 and 30 seconds) were spent.
     /// </summary>
     event Func<Exception?, Task>? Closed;
 

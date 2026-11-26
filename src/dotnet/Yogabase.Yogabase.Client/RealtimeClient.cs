@@ -466,6 +466,14 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
         throw new ArgumentOutOfRangeException(nameof(code), code, "Unknown presence code.");
     }
 
+    /// <summary>
+    /// Raises <see cref="Closed"/>. The gateway closes an ended session's connection with SignalR's
+    /// close message carrying <c>invalid_token: The session of this connection has ended.</c> and no
+    /// reconnect allowed, which the SignalR client hands here as a <see cref="HubException"/>
+    /// ("The server closed the connection with the following error: invalid_token: ..."); that, and
+    /// a reconnect the retry policy stopped because the session ended, is reported as
+    /// <see cref="YogabaseRealtimeErrors.SessionEnded"/>.
+    /// </summary>
     private async Task HandleClosedAsync(Exception? exception)
     {
         lock (subscriptionGate)
@@ -473,7 +481,8 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
             activeSubscriptions.Clear();
         }
 
-        var reported = Interlocked.Exchange(ref reconnectRefusedForSession, 0) == 1
+        var refusedReconnect = Interlocked.Exchange(ref reconnectRefusedForSession, 0) == 1;
+        var reported = refusedReconnect || IsSessionEnded(exception)
             ? SessionEndedError()
             : exception;
         var handlers = Closed;
@@ -493,8 +502,11 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
     /// <summary>
     /// Whether a failed connect or reconnect says the session ended: the gateway answered the
     /// negotiation (or the WebSocket upgrade) <c>401</c>, the realm's <c>invalid_token</c>, or the
-    /// session's refresh was refused as <c>invalid_grant</c>, which ended the stored session. A
-    /// transport fault, a timeout or any other status is not, and is reconnected as before.
+    /// session's refresh was refused as <c>invalid_grant</c>, which ended the stored session; or the
+    /// gateway closed the connection with the close error <c>invalid_token: ...</c>, which a retry
+    /// policy is never asked about (the close allows no reconnect) but which ends the reconnect at
+    /// once should one ever be allowed. A transport fault, a timeout, a close with any other error
+    /// or any other status is not, and is reconnected as before.
     /// </summary>
     private static bool IsSessionEnded(Exception? exception)
     {
@@ -504,6 +516,7 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
             {
                 case YogabaseApiException { StatusCode: 401, Code: YogabaseRealtimeErrors.SessionEnded }:
                 case YogabaseApiException { StatusCode: 400, Code: "invalid_grant" }:
+                case HubException hub when IsSessionEndedRefusal(hub):
                     return true;
                 case HttpRequestException http when IsUnauthorized(http):
                     return true;
@@ -538,8 +551,12 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
     }
 
     /// <summary>
-    /// The hub refuses a call of a connection whose session ended with <c>invalid_token: ...</c> and
-    /// closes the connection; the SignalR client prefixes the message as it does every hub error.
+    /// The gateway ends a connection whose session ended with SignalR's close message carrying the
+    /// error <c>invalid_token: The session of this connection has ended.</c>; the SignalR client
+    /// fails a call still pending on it, and raises its own Closed, with a <see cref="HubException"/>
+    /// whose message is "The server closed the connection with the following error: " and that
+    /// error. A gateway that refused the hub call itself with <c>invalid_token: ...</c> is read the
+    /// same way, the client prefixing that message as it does every hub error.
     /// </summary>
     private static bool IsSessionEndedRefusal(HubException exception)
     {

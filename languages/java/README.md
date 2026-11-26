@@ -14,7 +14,7 @@ The generated REST surface includes bootstrap, signup and interactive auth endpo
 stateless Function invocation, Actor Lambda invocation, Workflow start/cancel, Jobs, Schedules, the
 Data API and game servers. The contract returns a separate realtime origin, but this package does
 not include a JVM SignalR wrapper; an application that connects there with its own client treats a
-reconnect answered `401 invalid_token` as the session having ended (sign in again), not as a dropped
+reconnect answered `401 invalid_token`, or a close whose error begins `invalid_token:` (the gateway's close of an ended session's connection, which allows no reconnect), as the session having ended (sign in again), not as a dropped
 connection to retry.
 
 The serialization modules are direct compile dependencies because the generated client registers
@@ -112,7 +112,7 @@ could not be ended and MFA stays off. A completed password reset, an administrat
 disable or delete of the account (2026-11-26) also end every session it held: the application
 gateway refuses the access token in hand with `401` from then on (the realtime gateway refuses it
 too, with `401 invalid_token`, and closes an open connection of that session at its next hub call,
-and otherwise within 30 seconds), and the next refresh is `400 invalid_grant`. An enable after a disable restores no session;
+and otherwise within 30 seconds, by a SignalR close whose error is `invalid_token: The session of this connection has ended.` and which allows no reconnect), and the next refresh is `400 invalid_grant`. An enable after a disable restores no session;
 after a delete the password signs in no one, and signing up again with the same address makes a new
 user. A `409` from the password-reset completion means a session could not be ended and nothing was
 changed; send it again. A session's access token is accepted only by the gateway of the environment that

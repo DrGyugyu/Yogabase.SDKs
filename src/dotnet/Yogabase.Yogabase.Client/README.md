@@ -96,8 +96,9 @@ the authorize step answers `interactive_login_required`.
   account (2026-11-26) also end every session it held: the application gateway refuses the access token in hand
   with `401` from then on, and `Auth.RefreshAsync()` is `400 invalid_grant`, which ends the stored session; sign
   in again. The realtime gateway refuses that token too: an open connection of an ended session is closed at its
-  next hub call, and otherwise within 30 seconds, and connecting again with it is refused
-  (see [Realtime and the end of a session](#realtime-and-the-end-of-a-session)). An enable after a disable restores no
+  next hub call, and otherwise within 30 seconds, by a close whose error is `invalid_token`, which the client
+  raises `Realtime.Closed` with as the session ended and does not reconnect after, and connecting again with
+  it is refused (see [Realtime and the end of a session](#realtime-and-the-end-of-a-session)). An enable after a disable restores no
   session, and after a delete the password signs in no one: signing up again with the same address makes a new
   user with a new `Subject`, and the old one's Data API rows and Storage objects stay under the old one. A
   `409` from `Auth.CompletePasswordResetAsync` means a session could not be ended at that moment and nothing
@@ -638,20 +639,23 @@ A connection ends when the access token it was opened with expires (15 minutes a
 and its subscriptions and tracked presence end with it; nothing sent while it was away is replayed.
 A connection whose session is ended (a sign-out, a completed password reset, an authenticator
 enrolment, an administrator's MFA reset, disable or delete) is closed by the gateway at its next hub
-call, and otherwise within 30 seconds, and the gateway refuses that session's token from then on with
-`401 invalid_token`. The client names that refusal, and stops at it:
+call, and otherwise within 30 seconds, with SignalR's close message carrying the error
+`invalid_token: The session of this connection has ended.` and no reconnect allowed, and the gateway
+refuses that session's token from then on with `401 invalid_token`. The client names that close and
+that refusal, and stops at them:
 
 - `ConnectAsync`, and every call that connects first, throws `YogabaseApiException` with status 401 and
   code `YogabaseRealtimeErrors.SessionEnded` (`invalid_token`) when the gateway refuses the token, and
-  also when the session's refresh was refused as `invalid_grant`. A hub call the gateway refuses because
-  the session ended throws the same.
+  also when the session's refresh was refused as `invalid_grant`. A hub call the gateway closes the
+  connection at, and any call still pending when that close arrives, throws the same.
+- The gateway's close of an ended session raises `Realtime.Closed` with the same exception, and the
+  client does not reconnect after it, even were the close to allow one.
 - The automatic reconnect after a dropped transport (at 0, 2, 10 and 30 seconds) ends at that refusal
   instead of trying again, and `Realtime.Closed` is raised with the same exception.
 - `Realtime.Closed` is raised whenever the connection closes and will not reconnect by itself: with
-  `null` after `DisconnectAsync` and when the gateway closed it without naming an error (as it closes an
-  ended session's connection; the next `ConnectAsync` says whether that was the session), with the
-  session-ended exception above, or with the error the connection closed with once the reconnects were
-  spent.
+  `null` after `DisconnectAsync` and when the gateway closed it without naming an error, with the
+  session-ended exception above, or with the error the connection closed with (a close with any other
+  error is a `HubException`, not the session ended) once the reconnects were spent.
 
 ```csharp
 yogabase.Realtime.Closed += async error =>
@@ -666,8 +670,8 @@ yogabase.Realtime.Closed += async error =>
 Desired subscriptions and tracked topics are kept, so a `ConnectAsync` after a new sign-in subscribes
 and tracks them again. A 401 for any other reason the gateway has (a token of another environment) is
 named the same way. `RealtimeSessionEndTests` pins this against a real SignalR hub on loopback that
-refuses an ended session's negotiation and hub calls as the product's realtime gateway does; no live
-installation has run it.
+refuses an ended session's negotiation and closes its connection with the product's close message, at
+a hub call and at its sweep, as the product's realtime gateway does; no live installation has run it.
 
 ## Workload delivery
 
