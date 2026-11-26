@@ -339,6 +339,13 @@ The mediated store is content-addressed and **create-if-absent**; there is no ov
   `LambdaApiException` the gateway answers: status 403, code `key_reserved_prefix`. A directory
   that merely starts the same way — `environment/settings.json` — is an ordinary key, and
   `environment/` an ordinary prefix.
+- `users/{sub}/` belongs to one signed-in user, who alone reaches it through the client API (since
+  2026-11-26). A function runs as the project, not as a user, so it reaches no user's prefix: a write,
+  read, delete or listing of a key whose first segment is `users` is refused with status 403 and code
+  `key_outside_user_prefix` (`LambdaRefusalCodes.KeyOutsideUserPrefix`), and one whose first segment is
+  `users` in another case or a Unicode compatibility form (`Users`, `USERS`, fullwidth letters) with
+  `key_user_prefix_ambiguous`. A listing outside it leaves every `users/` key out and hands out no
+  cursor that names one. This wrapper does not refuse these keys itself; the gateway does.
 
 ### Issuing a user token
 

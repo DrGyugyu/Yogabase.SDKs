@@ -76,6 +76,15 @@ public static class LambdaRefusalCodes
     /// <summary>403: the key or prefix enters the reserved <c>environments/</c> layout. Also refused before transport.</summary>
     public const string KeyReservedPrefix = "key_reserved_prefix";
 
+    /// <summary>
+    /// 403: the key or prefix enters <c>users/</c>, where only a signed-in user reaches their own <c>users/{sub}/</c>.
+    /// A function runs as the project, not as a user, so every <c>users/</c> key is refused to it.
+    /// </summary>
+    public const string KeyOutsideUserPrefix = "key_outside_user_prefix";
+
+    /// <summary>403: the key's first segment is <c>users</c> in another case or a Unicode compatibility form.</summary>
+    public const string KeyUserPrefixAmbiguous = "key_user_prefix_ambiguous";
+
     /// <summary>413: a bounded positive Content-Length is required.</summary>
     public const string ObjectLengthInvalid = "object_length_invalid";
 

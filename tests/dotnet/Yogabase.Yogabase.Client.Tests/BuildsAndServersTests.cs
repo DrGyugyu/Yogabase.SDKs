@@ -201,8 +201,10 @@ public sealed class BuildsAndServersTests
 
     // The Agones-shaped typed addresses: an `address` and `addresses: [{type, address}]` on the instance
     // and on each port. The mirrored client document declares only the instance's `address` (optional, 1 to
-    // 253 characters); the typed list and the per-port pair are extras this client reads when a Control
-    // Plane sends them, and a client that refuses unknown members must accept all of them.
+    // 253 characters) and says no typed list and no per-port address is sent (2026-11-25). The members that
+    // read them are obsolete and always null against Yogabase; an answer that carries them is still read and
+    // checked as before, so code written against them keeps working until they are removed.
+#pragma warning disable CS0618
     private const string TypedAddressAllocation =
         "{\"serverId\":\"srv-01\",\"state\":\"Allocated\","
         + "\"address\":\"203.0.113.10\","
@@ -301,6 +303,180 @@ public sealed class BuildsAndServersTests
             client.Servers.StartAsync("battle", TestContext.Current.CancellationToken));
 
         Assert.Equal("server_response_invalid", exception.Code);
+    }
+
+#pragma warning restore CS0618
+
+    // The contract (2026-11-25) declares GameServer and GameServerPort closed, with no typed address list and no
+    // per-port address; the members that read them say so.
+    [Fact]
+    public void TheTypedAddressMembersTheContractDoesNotDeclareAreObsolete()
+    {
+        foreach (var member in new System.Reflection.MemberInfo[]
+        {
+            typeof(YogabaseServer).GetProperty("Addresses")!,
+            typeof(YogabaseServerPort).GetProperty("Address")!,
+            typeof(YogabaseServerPort).GetProperty("Addresses")!,
+#pragma warning disable CS0618
+            typeof(YogabaseServerAddress),
+#pragma warning restore CS0618
+        })
+        {
+            Assert.NotNull(member.GetCustomAttributes(typeof(ObsoleteAttribute), inherit: false).SingleOrDefault());
+        }
+
+        Assert.Null(typeof(YogabaseServer).GetProperty("Address")!.GetCustomAttributes(typeof(ObsoleteAttribute), inherit: false).SingleOrDefault());
+    }
+
+    [Fact]
+    public async Task ServerStartSendsTheIdempotencyKeyWhenOneIsGiven()
+    {
+        var bodies = new List<string>();
+        var handler = new ScriptedHandler(async (request, cancellationToken) =>
+        {
+            bodies.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+            return Json(HttpStatusCode.OK, Allocation());
+        });
+        await using var client = await ClientAsync(handler);
+        var request = new YogabaseServerStartRequest { Service = "battle", IdempotencyKey = "match-42/retry" };
+
+        var first = await client.Servers.StartAsync(request, TestContext.Current.CancellationToken);
+        var retried = await client.Servers.StartAsync(request, TestContext.Current.CancellationToken);
+
+        Assert.Equal(["{\"service\":\"battle\",\"idempotencyKey\":\"match-42/retry\"}", "{\"service\":\"battle\",\"idempotencyKey\":\"match-42/retry\"}"], bodies);
+        Assert.Equal(first.ServerId, retried.ServerId);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" key")]
+    [InlineData("key ")]
+    [InlineData("key\u0007")]
+    [InlineData("line\nbreak")]
+    public async Task ServerStartRefusesAMalformedIdempotencyKeyBeforeTransport(string key)
+    {
+        var calls = 0;
+        var handler = new ScriptedHandler((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Json(HttpStatusCode.OK, Allocation()));
+        });
+        await using var client = await ClientAsync(handler);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => client.Servers.StartAsync(
+            new YogabaseServerStartRequest { Service = "battle", IdempotencyKey = key },
+            TestContext.Current.CancellationToken));
+
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task ServerStartTakesAnIdempotencyKeyOfExactlyTheBound()
+    {
+        string? body = null;
+        var handler = new ScriptedHandler(async (request, cancellationToken) =>
+        {
+            body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return Json(HttpStatusCode.OK, Allocation());
+        });
+        await using var client = await ClientAsync(handler);
+
+        await client.Servers.StartAsync(new YogabaseServerStartRequest { Service = "battle", IdempotencyKey = new string('k', 256) }, TestContext.Current.CancellationToken);
+        await Assert.ThrowsAsync<ArgumentException>(() => client.Servers.StartAsync(
+            new YogabaseServerStartRequest { Service = "battle", IdempotencyKey = new string('k', 257) },
+            TestContext.Current.CancellationToken));
+
+        Assert.Contains(new string('k', 256), body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(409, "server_idempotency_conflict")]
+    [InlineData(429, "server_unavailable")]
+    [InlineData(503, "server_unavailable")]
+    [InlineData(504, "server_unavailable")]
+    public async Task TheNamedServerRefusalsCarryTheirStatusAndCode(int status, string code)
+    {
+        var handler = new ScriptedHandler((_, _) => Task.FromResult(Json(
+            (HttpStatusCode)status,
+            "{\"title\":\"Game server request refused\",\"status\":" + status + ",\"detail\":\"Refused.\",\"code\":\"" + code + "\"}")));
+        await using var client = await ClientAsync(handler);
+
+        foreach (var call in new Func<Task>[]
+        {
+            () => client.Servers.StartAsync(new YogabaseServerStartRequest { Service = "battle", IdempotencyKey = "k-1" }, TestContext.Current.CancellationToken),
+            () => client.Servers.ListAsync(TestContext.Current.CancellationToken),
+            () => client.Servers.GetAsync("srv-01", TestContext.Current.CancellationToken),
+            () => client.Servers.StopAsync("srv-01", TestContext.Current.CancellationToken),
+        })
+        {
+            var exception = await Assert.ThrowsAsync<YogabaseApiException>(call);
+            Assert.Equal((status, code), (exception.StatusCode, exception.Code));
+        }
+    }
+
+    [Fact]
+    public async Task AListCutAtItsBoundSaysSoAndACompleteOneDoesNot()
+    {
+        var cut = true;
+        var handler = new ScriptedHandler((_, _) =>
+        {
+            var response = Json(HttpStatusCode.OK, "[" + Allocation() + "]");
+            if (cut)
+            {
+                response.Headers.TryAddWithoutValidation("X-Yogabase-List-Truncated", "true");
+            }
+            return Task.FromResult(response);
+        });
+        await using var client = await ClientAsync(handler);
+
+        var truncated = await client.Servers.ListAsync(TestContext.Current.CancellationToken);
+        cut = false;
+        var complete = await client.Servers.ListAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(truncated.Truncated);
+        Assert.Equal("srv-01", Assert.Single(truncated).ServerId);
+        Assert.False(complete.Truncated);
+        Assert.Equal("srv-01", complete[0].ServerId);
+    }
+
+    [Theory]
+    [InlineData("false")]
+    [InlineData("True")]
+    [InlineData("")]
+    [InlineData("true, true")]
+    public async Task AListMarkOtherThanTheContractsIsRefused(string mark)
+    {
+        var handler = new ScriptedHandler((_, _) =>
+        {
+            var response = Json(HttpStatusCode.OK, "[" + Allocation() + "]");
+            response.Headers.TryAddWithoutValidation("X-Yogabase-List-Truncated", mark);
+            return Task.FromResult(response);
+        });
+        await using var client = await ClientAsync(handler);
+
+        var exception = await Assert.ThrowsAsync<YogabaseApiException>(() => client.Servers.ListAsync(TestContext.Current.CancellationToken));
+
+        Assert.Equal((502, "server_response_invalid"), (exception.StatusCode, exception.Code));
+    }
+
+    // An ended instance read by its id: Terminated, no address and no ports, which the client reads as given.
+    [Fact]
+    public async Task AnEndedInstanceReadsWithNoAddressAndNoPorts()
+    {
+        var handler = new ScriptedHandler((_, _) => Task.FromResult(Json(
+            HttpStatusCode.OK,
+            "{\"serverId\":\"srv-01\",\"state\":\"Terminated\",\"networkPorts\":[]}")));
+        await using var client = await ClientAsync(handler);
+
+        var read = await client.Servers.GetAsync("srv-01", TestContext.Current.CancellationToken);
+        var stopped = await client.Servers.StopAsync("srv-01", TestContext.Current.CancellationToken);
+
+        foreach (var server in new[] { read, stopped })
+        {
+            Assert.Equal("Terminated", server.State);
+            Assert.Null(server.Address);
+            Assert.Empty(server.NetworkPorts);
+        }
     }
 
     [Theory]
