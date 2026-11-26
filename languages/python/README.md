@@ -85,8 +85,23 @@ asyncio.run(main())
 - **The session** holds `access_token`, `refresh_token` and `project_id` (the bootstrap's, which the
   Jobs and schedules clients ask for). It refreshes its rotating tokens a minute before they expire,
   once however many calls are waiting, and adds the bearer only to requests for the gateway origin.
-  The authored clients take `access_token=session.get_access_token`. It does not name the user: the
-  gateway encrypts its access tokens for itself, and this client does not read the identity token.
+  The authored clients take `access_token=session.get_access_token`.
+- **The session names the user** (since 2026-11-26). `session.user_id` is the `sub` of the identity token the
+  token endpoint returns (the gateway encrypts its access tokens for itself, so there is no user id in them),
+  held to this client as the .NET client's `Subject` is: a compact JWS under an asymmetric algorithm, `iss`
+  equal to the discovery document's `issuer` exactly, this client in `aud` and as `azp` when present (required
+  with several audiences), a trimmed `sub` of at most 256 characters, and an `at_hash`, when present, of the
+  access token beside it. The signature and the times are not checked, so it is for display and correlation,
+  never authorization. A failing token is `502 id_token_invalid` and nothing is kept; without one `user_id` is
+  `None`. A refresh keeps it, and one whose identity token names another user ends the session.
+- **Signing out ends the session at the gateway.** `await session.sign_out()` posts `/auth/logout` with the
+  access token as a bearer, which revokes the session's refresh token (the user's other devices stay signed
+  in), then drops the tokens. An access token within a minute of its expiry is not sent; the refresh token is
+  revoked at the discovery document's `revocation_endpoint` (RFC 7009) instead. A refusal raises and keeps the
+  tokens. A gateway from before 2026-11-25 advertises no revocation endpoint and revokes nothing. Completing a
+  password reset, enrolling an authenticator and an administrator's MFA reset also end every refresh token the
+  user holds: the next refresh is `400 invalid_grant`, which ends the session as below. A session's access token
+  is accepted only by the gateway of the environment that issued it.
 - **A refresh can end the session.** The gateway rotates refresh tokens, so once it answers a refresh
   with a 200 it has redeemed the one sent. An answer the client then refuses
   (`502 token_response_invalid`: not JSON, no bearer access token, a lifetime that is not a whole number
@@ -110,7 +125,11 @@ asyncio.run(main())
   it when reporting a problem). `401 invalid_credentials` is a wrong password, an unknown account, an
   unconfirmed e-mail and a locked account alike, never told apart; `403 mfa_enrollment_required` means
   the project requires MFA and the account has none; `429 authentication_rate_limited`. An account with
-  MFA raises `202 mfa_required`: call again with the authenticator code as `mfa_code=`. A redirect, state
+  MFA raises `202 mfa_required`: call again with the authenticator code as `mfa_code=`, or with one unused
+  recovery code as `recovery_code=` for a user who lost the authenticator (`400 recovery_code_invalid`,
+  `401 mfa_challenge_missing`; an account without MFA signs in without spending it). A login without an
+  address or password is `400 credentials_required`, and sign-up past the attempt budget
+  `429 authentication_rate_limited`. A redirect, state
   or code that does not check out is `400 authorization_redirect_mismatch` or
   `400 authorization_response_invalid`, an `error` the authorization server sends back is the code, and
   the token endpoint keeps its own (`invalid_grant`). No token request follows any of these.
