@@ -89,6 +89,14 @@ the authorize step answers `interactive_login_required`.
   MFA reset each end every refresh token the user holds, on every device: the next refresh is
   `400 invalid_grant`, which ends the stored session, as above. `Auth.ConfirmMfaAsync` renews this client's own
   session when it held one (at setup or at the confirmation), with the identity cookie the gateway re-issued.
+  A completed password reset, an administrator's MFA reset, disable or delete of the account (2026-11-26) also
+  end every session it held: the application gateway refuses the access token in hand with `401` from then on
+  (the realtime gateway accepts it until its own expiry, at most 15 minutes), and `Auth.RefreshAsync()` is
+  `400 invalid_grant`, which ends the stored session; sign in again. An enable after a disable restores no
+  session, and after a delete the password signs in no one: signing up again with the same address makes a new
+  user with a new `Subject`, and the old one's Data API rows and Storage objects stay under the old one. A
+  `409` from `Auth.CompletePasswordResetAsync` means a session could not be ended at that moment and nothing
+  was changed; repeat the call with the same token.
 - **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
   issued it, and a sibling environment's gateway refuses it (`401`), so a client signed in at one environment's
   gateway cannot call another's with that session; this client sends its tokens only to the gateway it was created

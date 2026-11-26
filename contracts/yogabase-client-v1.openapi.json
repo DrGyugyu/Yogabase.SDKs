@@ -391,7 +391,7 @@
     "/auth/password/reset/complete": {
       "post": {
         "operationId": "completeYogabasePasswordReset",
-        "description": "Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing.",
+        "description": "Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing. A completed reset also signs the account out everywhere: every session it held before is ended, so its refresh tokens and access tokens are refused. 409 means a session could not be ended at that moment and nothing was changed; retry the reset.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -401,7 +401,8 @@
         },
         "responses": {
           "204": { "$ref": "#/components/responses/NoContent" },
-          "400": { "$ref": "#/components/responses/Problem" }
+          "400": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" }
         }
       }
     },

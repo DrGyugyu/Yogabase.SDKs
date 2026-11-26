@@ -102,7 +102,13 @@ revoked at the discovery document's `revocation_endpoint` (RFC 7009) instead. A 
 keeps the tokens. A gateway from before 2026-11-25 advertises no revocation endpoint and revokes
 nothing. Completing a password reset, enrolling an authenticator and an administrator's MFA reset also
 end every refresh token the user holds: the next refresh is `400 invalid_grant`, which ends the
-session as below. A session's access token is accepted only by the gateway of the environment that
+session as below. A completed password reset, an administrator's MFA reset, disable or delete of the
+account (2026-11-26) also end every session it held: the application gateway refuses the access token
+in hand with `401` from then on (the realtime gateway accepts it until its own expiry, at most 15
+minutes), and the next refresh is `400 invalid_grant`. An enable after a disable restores no session;
+after a delete the password signs in no one, and signing up again with the same address makes a new
+user. A `409` from the password-reset completion means a session could not be ended and nothing was
+changed; send it again. A session's access token is accepted only by the gateway of the environment that
 issued it. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401`
 after that upgrade, and a refresh issues a bound one: the session has no call that forces a refresh, so
 sign in again, or let `accessToken()` refresh it on its own within a minute of its expiry.
