@@ -11,13 +11,16 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface UseRequestBuilder extends BaseRequestBuilder<UseRequestBuilder> {
     /**
+     * Completes a sign-in that answered 202 mfa_required with one unused recovery code in place of an authenticator code, for a user who lost the authenticator. It reads the same short-lived challenge cookie as verifyYogabaseMfa and, on 204, establishes the same interactive session. Each code works once: 400 recovery_code_invalid for a used, wrong or missing code; 401 mfa_challenge_missing without a challenge, or when the account was locked out or lost its confirmation since; 429 authentication_rate_limited past the attempt budget.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @throws {Problem} error when the service returns a 400 status code
      * @throws {Problem} error when the service returns a 401 status code
+     * @throws {Problem} error when the service returns a 429 status code
      */
      post(body: RecoveryCodeRequest, requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<void>;
     /**
+     * Completes a sign-in that answered 202 mfa_required with one unused recovery code in place of an authenticator code, for a user who lost the authenticator. It reads the same short-lived challenge cookie as verifyYogabaseMfa and, on 204, establishes the same interactive session. Each code works once: 400 recovery_code_invalid for a used, wrong or missing code; 401 mfa_challenge_missing without a challenge, or when the account was locked out or lost its confirmation since; 429 authentication_rate_limited past the attempt budget.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
@@ -38,6 +41,7 @@ export const UseRequestBuilderRequestsMetadata: RequestsMetadata = {
         errorMappings: {
             400: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "sendNoResponseContent",
         requestBodyContentType: "application/json",

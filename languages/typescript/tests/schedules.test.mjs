@@ -220,7 +220,7 @@ test("a malformed definition is refused before the network, on create and on upd
         "no attempts": { maxAttempts: 0 },
         "attempts over 16": { maxAttempts: 17 },
         "a deadline of zero": { deadlineSeconds: 0 },
-        "a deadline over a day": { deadlineSeconds: 86_401 },
+        "a deadline over an hour": { deadlineSeconds: 3_601 },
         "a payload that is not bytes": { payload: "hello" },
         "an invalid one-shot instant": { oneShotAtUtc: "not a time" },
         "an invalid one-shot date": { oneShotAtUtc: new Date(Number.NaN) },
@@ -244,12 +244,12 @@ test("the longest accepted values of every bounded member are sent", async () =>
         timeZone: "z".repeat(128),
         maxCatchUp: 128,
         maxAttempts: 16,
-        deadlineSeconds: 86_400,
+        deadlineSeconds: 3_600,
     }));
     const body = JSON.parse(fake.calls[0].init.body);
     assert.equal(body.scheduleId.length, 128);
     assert.equal(body.functionId.length, 256);
-    assert.equal(body.deadlineSeconds, 86_400);
+    assert.equal(body.deadlineSeconds, 3_600);
 });
 
 test("a schedule id that follows the rule is sent unchanged in the body and as one segment of the path", async () => {

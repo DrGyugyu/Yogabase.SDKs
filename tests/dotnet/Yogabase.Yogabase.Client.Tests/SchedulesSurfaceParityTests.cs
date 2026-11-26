@@ -126,7 +126,7 @@ public sealed class SchedulesSurfaceParityTests
         // Digit separators differ between languages; the numbers do not.
         var text = (await ReadAsync(language)).Replace("_", string.Empty, StringComparison.Ordinal);
 
-        foreach (var bound in new[] { "1048576", "86400", "3600", "128", "256", "64", "16" })
+        foreach (var bound in new[] { "1048576", "3600", "128", "256", "64", "16" })
         {
             Assert.True(text.Contains(bound, StringComparison.Ordinal), $"{language} no longer states the bound {bound}.");
         }

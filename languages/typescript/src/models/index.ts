@@ -14,7 +14,7 @@ export interface ActorInvocationRequest extends Parsable {
      */
     deadline?: Date | null;
     /**
-     * The idempotencyKey property
+     * The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request.
      */
     idempotencyKey?: string | null;
     /**
@@ -928,6 +928,7 @@ export function deserializeIntoGameServerPort(gameServerPort: Partial<GameServer
 export function deserializeIntoGameServerStartRequest(gameServerStartRequest: Partial<GameServerStartRequest> | undefined = {}) : Record<string, (node: ParseNode) => void> {
     return {
         "customData": n => { gameServerStartRequest.customData = n.getObjectValue<GameServerStartRequest_customData>(createGameServerStartRequest_customDataFromDiscriminatorValue); },
+        "idempotencyKey": n => { gameServerStartRequest.idempotencyKey = n.getStringValue(); },
         "service": n => { gameServerStartRequest.service = n.getStringValue(); },
     }
 }
@@ -1325,13 +1326,16 @@ export interface ExternalIdentityStartResponse extends Parsable {
      */
     state?: string | null;
 }
+/**
+ * One game-server instance as a client sees it: its id, its lifecycle state, its ports and its one address. Nothing else about the instance is sent, and in particular no addresses list.
+ */
 export interface GameServer extends Parsable {
     /**
-     * The instance's address in the Agones shape: the same host every networkPorts entry carries, an IP literal or a DNS name. Omitted, never empty, when no member has observed an address for this instance; clients dial host:externalPort as given.
+     * The instance's address in the Agones shape: the same host every networkPorts entry carries, an IP literal or a DNS name. Omitted, never empty, exactly when networkPorts is empty: when no member has observed an address for this instance, or the instance has ended; clients dial host:externalPort as given.
      */
     address?: string | null;
     /**
-     * Empty when no member has observed an address for this instance; a client must not connect to such an instance.
+     * Empty when no member has observed an address for this instance, and always empty once the instance has ended (Terminated, or its Pod proven gone), whatever address was observed before; a client must not connect to such an instance.
      */
     networkPorts?: GameServerPort[] | null;
     /**
@@ -1343,13 +1347,16 @@ export interface GameServer extends Parsable {
      */
     state?: string | null;
 }
+/**
+ * One externally reachable port of an instance. A port has no address of its own: every port of an instance is reached at the instance's one address, which host repeats. No per-port address and no list of typed addresses (Advertised, ExternalIP, InternalIP, PodIP and the like) is sent, on a port or on the instance; the member observes addresses per instance and the Control Plane hands out the one a client dials.
+ */
 export interface GameServerPort extends Parsable {
     /**
      * Port to connect to on host.
      */
     externalPort?: number | null;
     /**
-     * Node address the member observed. Never composed by the Control Plane.
+     * The address to dial for this port, as the member observed and signed it: an IP literal or a DNS name, the same value as the instance's address. Never composed by the Control Plane.
      */
     host?: string | null;
     /**
@@ -1372,6 +1379,10 @@ export interface GameServerStartRequest extends Parsable {
      */
     customData?: GameServerStartRequest_customData | null;
     /**
+     * The caller's key for this start: 1 to 256 characters, with no leading or trailing white space and no control character. It belongs to the signed-in user in the environment of the gateway that took the call: the same user repeating the same start under it is answered with the server the first one allocated, through any gateway and across a gateway restart; a different start of that user under it, and a start under it after that server was released, is refused with server_idempotency_conflict; and another user's use of the same text is that user's own start. A key is remembered until 24 hours after its server ended. Omitted, every start is a new allocation.
+     */
+    idempotencyKey?: string | null;
+    /**
      * Canonical hosted-service id to allocate an instance of.
      */
     service?: string | null;
@@ -1391,7 +1402,7 @@ export interface InvocationRequest extends Parsable {
      */
     deadline?: Date | null;
     /**
-     * The idempotencyKey property
+     * The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request. A finished invocation is kept for 24 hours: the same request repeated after that is a new invocation and runs again.
      */
     idempotencyKey?: string | null;
     /**
@@ -1482,7 +1493,7 @@ export interface Job extends Parsable {
      */
     resultReference?: string | null;
     /**
-     * Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. A failed attempt sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress.
+     * Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. An attempt that fails for a reason a later attempt can outlast (it ran past its time, or the sandbox or the object store failed) sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. An attempt that no later attempt can change sends the job straight to DeadLettered whatever attempts remain: above all a function that throws (failureCode lambda_customer_failed), since a function has no way to ask for a retry. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress.
      */
     status?: JobStatus | null;
     /**
@@ -1676,7 +1687,7 @@ export interface ScheduleDefinitionRequest extends Parsable {
      */
     cron?: string | null;
     /**
-     * How long an occurrence's invocation has to finish, counted from when the scheduler starts it: the poll that finds the occurrence due, which is a little after its time.
+     * How long an occurrence's invocation has to finish, counted from when the scheduler starts it: the poll that finds the occurrence due, which is a little after its time. An hour at most, as an asynchronous call has; a write with more is 400 and the problem's detail names this member. (Up to 86400 was accepted before 2026-11-25 and never dispatched; a schedule stored with more must be written again, and until then its occurrences end as invocation_deadline_unsupported without running.)
      */
     deadlineSeconds?: number | null;
     /**
@@ -2007,6 +2018,7 @@ export function serializeGameServerPort(writer: SerializationWriter, gameServerP
 export function serializeGameServerStartRequest(writer: SerializationWriter, gameServerStartRequest: Partial<GameServerStartRequest> | undefined | null = {}, isSerializingDerivedType: boolean = false) : void {
     if (!gameServerStartRequest || isSerializingDerivedType) { return; }
     writer.writeObjectValue<GameServerStartRequest_customData>("customData", gameServerStartRequest.customData, serializeGameServerStartRequest_customData);
+    writer.writeStringValue("idempotencyKey", gameServerStartRequest.idempotencyKey);
     writer.writeStringValue("service", gameServerStartRequest.service);
 }
 /**
@@ -2378,7 +2390,7 @@ export interface SignUpRequest extends Parsable {
 }
 export interface WorkflowCancelRequest extends Parsable {
     /**
-     * The idempotencyKey property
+     * The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request.
      */
     idempotencyKey?: string | null;
     /**
@@ -2392,7 +2404,7 @@ export interface WorkflowCancelRequest extends Parsable {
 }
 export interface WorkflowStartRequest extends Parsable {
     /**
-     * The idempotencyKey property
+     * The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request.
      */
     idempotencyKey?: string | null;
     /**
@@ -2452,7 +2464,7 @@ export const GameServerPort_protocolObject = {
     Udp: "udp",
 } as const;
 /**
- * Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. A failed attempt sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress.
+ * Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. An attempt that fails for a reason a later attempt can outlast (it ran past its time, or the sandbox or the object store failed) sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. An attempt that no later attempt can change sends the job straight to DeadLettered whatever attempts remain: above all a function that throws (failureCode lambda_customer_failed), since a function has no way to ask for a retry. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress.
  */
 export const JobStatusObject = {
     Queued: "Queued",

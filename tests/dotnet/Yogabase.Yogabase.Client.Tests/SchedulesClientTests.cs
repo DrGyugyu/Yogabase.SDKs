@@ -251,14 +251,14 @@ public sealed class SchedulesClientTests
         definition.TimeZone = new string('z', 128);
         definition.MaxCatchUp = 128;
         definition.MaxAttempts = 16;
-        definition.DeadlineSeconds = 86_400;
+        definition.DeadlineSeconds = 3_600;
 
         await client.Schedules.CreateAsync(definition, TestContext.Current.CancellationToken);
 
         using var document = JsonDocument.Parse(body!);
         Assert.Equal(128, document.RootElement.GetProperty("scheduleId").GetString()!.Length);
         Assert.Equal(256, document.RootElement.GetProperty("functionId").GetString()!.Length);
-        Assert.Equal(86_400, document.RootElement.GetProperty("deadlineSeconds").GetInt32());
+        Assert.Equal(3_600, document.RootElement.GetProperty("deadlineSeconds").GetInt32());
     }
 
     [Theory]
@@ -952,7 +952,7 @@ public sealed class SchedulesClientTests
         Assert.Equal(1_048_576, YogabaseSchedulesLimits.MaximumPayloadBytes);
         Assert.Equal(128, YogabaseSchedulesLimits.MaximumScheduleIdLength);
         Assert.Equal(16, YogabaseSchedulesLimits.MaximumAttempts);
-        Assert.Equal(86_400, YogabaseSchedulesLimits.MaximumDeadlineSeconds);
+        Assert.Equal(3_600, YogabaseSchedulesLimits.MaximumDeadlineSeconds);
         Assert.Equal(3_600, YogabaseSchedulesLimits.MaximumManualDeadlineSeconds);
     }
 
@@ -1024,7 +1024,7 @@ public sealed class SchedulesClientTests
             case "attempts-zero": definition.MaxAttempts = 0; break;
             case "attempts-over": definition.MaxAttempts = 17; break;
             case "deadline-zero": definition.DeadlineSeconds = 0; break;
-            case "deadline-over": definition.DeadlineSeconds = 86_401; break;
+            case "deadline-over": definition.DeadlineSeconds = 3_601; break;
             case "one-shot-unset-instant": definition.OneShotAtUtc = default(DateTimeOffset); break;
             default: throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
         }

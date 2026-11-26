@@ -25,15 +25,18 @@ export interface ServersRequestBuilder extends BaseRequestBuilder<ServersRequest
      */
      byServerId(serverId: string) : WithServerItemRequestBuilder;
     /**
-     * Every instance of the caller's environment as a bare array, ordered by server id. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.
+     * The instances the caller's environment still has, including those allocated to other callers, as a bare array ordered by server id and bounded to the first 200 and to 65536 bytes of JSON: when the first 200 would be larger than that, the array is the longest run of them, from the first, that fits. A list that left an instance out at either bound says so in its response header X-Yogabase-List-Truncated: true, and a complete list carries no such header; the body is a bare array either way. An instance that has ended is left out: one in state Terminated, and one whose Pod the cluster agent's complete instance report proves gone. GET /v1/servers/{serverId} still answers an ended instance's id, a Terminated one until 24 hours after it ended, and the id of a listed instance the array had no room for. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {Promise<GameServer[]>}
      * @throws {Problem} error when the service returns a 401 status code
+     * @throws {Problem} error when the service returns a 409 status code
+     * @throws {Problem} error when the service returns a 429 status code
      * @throws {Problem} error when the service returns a 503 status code
+     * @throws {Problem} error when the service returns a 504 status code
      */
      get(requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<GameServer[] | undefined>;
     /**
-     * Every instance of the caller's environment as a bare array, ordered by server id. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.
+     * The instances the caller's environment still has, including those allocated to other callers, as a bare array ordered by server id and bounded to the first 200 and to 65536 bytes of JSON: when the first 200 would be larger than that, the array is the longest run of them, from the first, that fits. A list that left an instance out at either bound says so in its response header X-Yogabase-List-Truncated: true, and a complete list carries no such header; the body is a bare array either way. An instance that has ended is left out: one in state Terminated, and one whose Pod the cluster agent's complete instance report proves gone. GET /v1/servers/{serverId} still answers an ended instance's id, a Terminated one until 24 hours after it ended, and the id of a listed instance the array had no room for. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
      */
@@ -65,7 +68,10 @@ export const ServersRequestBuilderRequestsMetadata: RequestsMetadata = {
         responseBodyContentType: "application/json",
         errorMappings: {
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             503: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            504: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "sendCollection",
         responseBodyFactory:  createGameServerFromDiscriminatorValue,

@@ -263,8 +263,11 @@ public static class YogabaseSchedulesLimits
     /// <summary>The fewest seconds an occurrence's invocation may be given.</summary>
     public const int MinimumDeadlineSeconds = 1;
 
-    /// <summary>The most seconds an occurrence's invocation may be given: 24 hours.</summary>
-    public const int MaximumDeadlineSeconds = 86_400;
+    /// <summary>
+    /// The most seconds an occurrence's invocation may be given: one hour, as an asynchronous call has. Before
+    /// 2026-11-25 the gateway accepted up to 86400 and never dispatched more than an hour; it refuses more now.
+    /// </summary>
+    public const int MaximumDeadlineSeconds = 3_600;
 
     /// <summary>The most characters a manual run's idempotency key may have.</summary>
     public const int MaximumIdempotencyKeyLength = 256;

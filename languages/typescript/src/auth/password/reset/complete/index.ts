@@ -11,14 +11,14 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface CompleteRequestBuilder extends BaseRequestBuilder<CompleteRequestBuilder> {
     /**
-     * Consumes the exact user id and one-time token delivered in the authentication-email action.
+     * Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @throws {Problem} error when the service returns a 400 status code
      */
      post(body: PasswordResetCompletionRequest, requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<void>;
     /**
-     * Consumes the exact user id and one-time token delivered in the authentication-email action.
+     * Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
