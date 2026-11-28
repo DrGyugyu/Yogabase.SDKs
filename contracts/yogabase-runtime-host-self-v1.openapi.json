@@ -32,7 +32,7 @@
       "drainWindowSeconds": 300,
       "instancePendingRetryAfterSeconds": 2
     },
-    "refusals": "Every refusal with a body is application/json {code, detail}, and RUNTIME_HOST_INSTANCE_PENDING alone adds retryAfterSeconds. The detail is a fixed sentence naming the cause; it never quotes the request. Each code is listed below under the operation that can answer it and the side that answers it: the relay itself, before anything is forwarded, or the Control Plane, whose status and body the relay returns verbatim. RUNTIME_HOST_INSTANCE_PENDING is the one retryable code; every other one is terminal for the call that produced it.",
+    "refusals": "Every refusal with a body is application/json {code, detail}, and RUNTIME_HOST_INSTANCE_PENDING alone adds retryAfterSeconds. The detail is a fixed sentence naming the cause; it never quotes the request. Each code is listed below under the operation that can answer it and the side that answers it: the relay itself, before anything is forwarded, or the Control Plane, whose status and body the relay returns verbatim. RUNTIME_HOST_INSTANCE_PENDING and RUNTIME_HOST_UNAVAILABLE are the retryable codes; every other one is terminal for the call that produced it. RUNTIME_HOST_UNAVAILABLE, which any operation can answer, is described under the gate extension rather than listed per operation.",
     "refusalCodes": {
       "relay": {
         "heartbeat": { "RUNTIME_HOST_RELAY_INVALID": 400 },
@@ -102,7 +102,7 @@
       "code": "RUNTIME_HOST_UNAVAILABLE",
       "status": 503,
       "open": true,
-      "statement": "A build whose compiled runtime-host gate (CapabilityGate.RuntimeHostV1) is closed answers every forwarded call 503 RUNTIME_HOST_UNAVAILABLE. This build's gate is open, so it never does."
+      "statement": "A build whose compiled runtime-host gate (CapabilityGate.RuntimeHostV1) is closed answers every forwarded call 503 RUNTIME_HOST_UNAVAILABLE. This build's gate is open, and it answers 503 RUNTIME_HOST_UNAVAILABLE to a call of any operation that it could not complete: the call could not be completed; repeat it. The code is retryable and carries no retryAfterSeconds."
     }
   },
   "paths": {
@@ -285,7 +285,7 @@
         }
       },
       "ServiceUnavailable": {
-        "description": "RUNTIME_HOST_INSTANCE_PENDING: the cluster agent has not yet reported this Pod incarnation, so there is no instance to answer for yet. It is retryable: repeat the identical call after retryAfterSeconds, and it succeeds once the observation arrives. A build whose compiled runtime-host gate is closed answers RUNTIME_HOST_UNAVAILABLE instead (see the gate extension).",
+        "description": "RUNTIME_HOST_INSTANCE_PENDING: the cluster agent has not yet reported this Pod incarnation, so there is no instance to answer for yet. It is retryable: repeat the identical call after retryAfterSeconds, and it succeeds once the observation arrives. RUNTIME_HOST_UNAVAILABLE: the call could not be completed; repeat it. It is retryable too, and a build whose compiled runtime-host gate is closed answers it to every call (see the gate extension).",
         "content": {
           "application/json": {
             "schema": {
@@ -493,7 +493,7 @@
       },
       "RelayRefusalCode": {
         "type": "string",
-        "description": "Every code this surface answers with. RUNTIME_HOST_INSTANCE_PENDING is the one retryable member. RUNTIME_HOST_WRONG_POD, RUNTIME_HOST_INSTANCE_NOT_FOUND and RUNTIME_HOST_BINDING_REJECTED belong to the instance-addressed contract and are never answered here: the instance is found by the Pod the agent stamped, so it is always that Pod's and always exists, and there is no binding envelope to reject.",
+        "description": "Every code this surface answers with. RUNTIME_HOST_INSTANCE_PENDING and RUNTIME_HOST_UNAVAILABLE are the retryable members. RUNTIME_HOST_WRONG_POD, RUNTIME_HOST_INSTANCE_NOT_FOUND and RUNTIME_HOST_BINDING_REJECTED belong to the instance-addressed contract and are never answered here: the instance is found by the Pod the agent stamped, so it is always that Pod's and always exists, and there is no binding envelope to reject.",
         "enum": [
           "RUNTIME_HOST_RELAY_INVALID",
           "RUNTIME_HOST_RELAY_ALLOCATION_BACKEND_ONLY",

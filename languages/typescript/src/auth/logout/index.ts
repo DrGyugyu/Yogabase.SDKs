@@ -9,10 +9,12 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface LogoutRequestBuilder extends BaseRequestBuilder<LogoutRequestBuilder> {
     /**
+     * Clears the interactive sign-in cookie. When the request also carries the session's access token as a bearer, the session ends too: the authorization its tokens belong to is revoked, so its refresh token is refused from then on, and the user's sessions on other devices go on. The access token in hand lapses at its own expiry. Without a bearer only the cookie is cleared; a client that holds a refresh token may also revoke it at the provider metadata's revocation_endpoint.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      */
      post(requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<void>;
     /**
+     * Clears the interactive sign-in cookie. When the request also carries the session's access token as a bearer, the session ends too: the authorization its tokens belong to is revoked, so its refresh token is refused from then on, and the user's sessions on other devices go on. The access token in hand lapses at its own expiry. Without a bearer only the cookie is cleared; a client that holds a refresh token may also revoke it at the provider metadata's revocation_endpoint.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
      */

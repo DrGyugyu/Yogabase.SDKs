@@ -64,8 +64,8 @@ export const YOGABASE_SCHEDULES_LIMITS = {
     maximumCatchUp: 128,
     maximumAttempts: 16,
     minimumDeadlineSeconds: 1,
-    /** 24 hours. */
-    maximumDeadlineSeconds: 86_400,
+    /** One hour, as an asynchronous call has (up to 86400 was accepted before 2026-11-25 and never dispatched). */
+    maximumDeadlineSeconds: 3_600,
     maximumIdempotencyKeyLength: 256,
     /** The furthest a manual run's deadline may be from now: one hour. */
     maximumManualDeadlineSeconds: 3_600,
@@ -122,7 +122,7 @@ export interface YogabaseScheduleDefinition {
     maxCatchUp: number;
     /** How many times an occurrence's invocation may be attempted, 1 through 16. */
     maxAttempts: number;
-    /** How long an occurrence's invocation has to finish, in seconds, 1 through 86400. */
+    /** How long an occurrence's invocation has to finish, in seconds, 1 through 3600 (an hour, as an asynchronous call has). */
     deadlineSeconds: number;
     /** The request every occurrence's invocation carries, at most 1 MiB, or absent for none. */
     payload?: Uint8Array;

@@ -10,7 +10,8 @@ The generated REST surface includes bootstrap, signup and interactive auth endpo
 Storage, stateless Function invocation, Actor Lambda invocation, Workflow start/cancel, and the
 request builders of the Jobs and schedule routes. The
 contract returns a separate realtime origin, but this package does not yet include or qualify a
-Dart/Flutter SignalR wrapper. The package is not published to pub.dev and is not
+Dart/Flutter SignalR wrapper; an application that connects there with its own client treats a reconnect answered
+`401 invalid_token`, or a close whose error begins `invalid_token:` (the gateway's close of an ended session's connection, which allows no reconnect), as the session having ended (sign in again), not as a dropped connection to retry. The package is not published to pub.dev and is not
 production-qualified.
 
 ## Getting started
@@ -82,6 +83,47 @@ Future<void> main() async {
   builders and the Jobs and schedules clients ask for). It refreshes them a minute before they expire,
   once however many calls are waiting, and adds the bearer only to requests for the gateway origin.
   `getAccessToken()` returns the current token.
+- **The session names the user** (since 2026-11-26). `session.userId` is the `sub` of the identity token the
+  token endpoint returns (the gateway encrypts its access tokens for itself), held to this client as the .NET
+  client's `Subject` is: a compact JWS under an asymmetric algorithm, `iss` equal to the discovery document's
+  `issuer` exactly, this client in `aud` and as `azp` when present (required with several audiences), a trimmed
+  `sub` of at most 256 characters, and an `at_hash`, when present, of the access token beside it. The signature
+  and the times are not checked, so it is for display and correlation, never authorization. A failing token is
+  `502 id_token_invalid` and nothing is kept; without one `userId` is null. A refresh keeps it, and one whose
+  identity token names another user ends the session.
+- **Signing out ends the session at the gateway.** `await session.signOut()` posts `/auth/logout` with the access
+  token as a bearer, which revokes the session's refresh token (the user's other devices stay signed in), then
+  drops the tokens. An access token within a minute of its expiry is not sent; the refresh token is revoked at the
+  discovery document's `revocation_endpoint` (RFC 7009) instead. A refusal throws and keeps the tokens. A gateway
+  from before 2026-11-25 advertises no revocation endpoint and revokes nothing. Completing a password reset,
+  enrolling an authenticator and an administrator's MFA reset also end every refresh token the user holds: the
+  next refresh is `400 invalid_grant`, which ends the session as below. Enrolling an authenticator (through the
+  generated `/auth/mfa/setup` and `/auth/mfa/confirm` builders) ends every other session of the account at once
+  (2026-11-26): their access tokens are refused with `401` from then on, not at their expiry; this session renews
+  nothing after it, so sign in again, and a `409 mfa_concurrent_update` from the confirmation means a session
+  could not be ended and MFA stays off. A completed password reset, an administrator's MFA reset, disable or
+  delete of the account (2026-11-26) also end every session it held: the application gateway refuses the access
+  token in hand with `401` from then on (the realtime gateway refuses it too, with `401 invalid_token`, and closes
+  an open connection of that session at its next hub call, and otherwise within 30 seconds, by a SignalR close whose error is `invalid_token: The session of this connection has ended.` and which allows no reconnect), and the next
+  refresh is `400 invalid_grant`. An enable after a
+  disable restores no session; after a delete the password signs in no one, and signing up again with the same
+  address makes a new user. A `409` from the password-reset completion means a session could not be ended and
+  nothing was changed; send it again. A session's access token is accepted only
+  by the gateway of the environment that issued it. A token issued before gateways began binding tokens
+  (2026-11-26) is refused once with `401` after that upgrade, and a refresh issues a bound one: the session has no
+  call that forces a refresh, so sign in again, or let `getAccessToken()` refresh it on its own within a minute of
+  its expiry.
+- **A recovery code** completes the second factor for a user who lost the authenticator:
+  `signInWithPassword(gateway, key, email, password, recoveryCode: code)` (`400 recovery_code_invalid`,
+  `401 mfa_challenge_missing`, `429 authentication_rate_limited`; an account without MFA signs in without spending
+  it). A login without an address or password is `400 credentials_required`.
+- **A refresh can end the session.** The gateway rotates refresh tokens, so once it answers a refresh
+  with a 200 it has redeemed the one sent. An answer the client then refuses
+  (`502 token_response_invalid`: not JSON, no bearer access token, a lifetime that is not a whole number
+  of seconds from 1 to 86400, a token that is not printable ASCII) drops the tokens instead of keeping a
+  spent refresh token, and so does a refresh the gateway refuses as `400 invalid_grant`. After either,
+  `getAccessToken()` throws `401 authentication_required` until the user signs in again. Any other
+  refusal, and a refresh that is never answered, keeps the tokens.
 - **Generated models are not exported** by the library: import the ones you build, such as
   `InvocationRequest`, from `package:yogabase_client/src/models/`.
 - **The user must already exist.** A user signs up with an e-mail address and a password
@@ -102,7 +144,7 @@ Future<void> main() async {
 - **A live check.** `test/yogabase_live_smoke.dart` signs in, invokes a function, then puts and gets an object. It prints SKIPPED
   unless `YOGABASE_SMOKE_GATEWAY`, `YOGABASE_SMOKE_PUBLISHABLE_KEY`, `YOGABASE_SMOKE_EMAIL`,
   `YOGABASE_SMOKE_PASSWORD` (an existing, confirmed user without MFA), `YOGABASE_SMOKE_FUNCTION_ID` and
-  `YOGABASE_SMOKE_FUNCTION_VERSION` (a deployed stateless function that accepts `{}`) are all set. Its invoke, put and get requests were checked against in-memory gateways. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Dart trusted that address's certificate through `dart --root-certs-file=<pem> run …`.
+  `YOGABASE_SMOKE_FUNCTION_VERSION` (a deployed stateless function that accepts `{}`) are all set. Its invoke, put and get requests were checked against in-memory gateways. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Dart trusted that address's certificate through `dart --root-certs-file=<pem> run …`. Its command, from this folder: `dart run test/yogabase_live_smoke.dart`.
 
 ## Signing in with a provider
 
@@ -390,6 +432,7 @@ dart run test/yogabase_delivery_source_test.dart
 dart run test/yogabase_jobs_source_test.dart
 dart run test/yogabase_schedules_source_test.dart
 dart run test/yogabase_sign_in_source_test.dart
+dart run test/yogabase_sign_in_user_and_sign_out_source_test.dart
 dart run test/yogabase_storage_source_test.dart
 ```
 
@@ -435,6 +478,17 @@ On 2026-10-20 Dart 3.13.5 from the Linux x64 archive (SHA-256 checked against it
 --enforce-lockfile` (lockfile unchanged), `dart analyze --fatal-infos --fatal-warnings` (no issues) and the
 five programs (all `PASS`); the smoke program printed SKIPPED. Regenerating the tree with the pinned Kiota
 changed nothing.
+
+On 2026-11-25, on macOS arm64 with Dart 3.13.5, `dart pub get --enforce-lockfile` (lockfile unchanged),
+`dart analyze --fatal-infos --fatal-warnings` (no issues) and the five programs (all `PASS`) ran again; the
+smoke program printed SKIPPED. The package is frozen; only `yogabase_sign_in.dart` and its test program
+changed, to end the session on a refused refresh.
+
+On 2026-11-26, on the same machine and Dart, after `yogabase_sign_in.dart` gained the user id, sign-out at
+the gateway and the recovery-code sign-in, `dart pub get --enforce-lockfile` left the lockfile unchanged,
+`dart analyze --fatal-infos --fatal-warnings` reported no issues and six programs passed: the five and
+`test/yogabase_sign_in_user_and_sign_out_source_test.dart` (11 checks). The generated tree was not
+regenerated.
 
 ## Licence
 

@@ -15,6 +15,10 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 {
     private static readonly TimeSpan RefreshSkew = TimeSpan.FromMinutes(1);
     private static readonly char[] EqualsSeparator = { '=' };
+
+    // The gateway's identity token is about a kilobyte; its access token is the large one.
+    private const int MaximumIdentityTokenLength = 64 * 1024;
+    private const int MaximumSubjectLength = 256;
     private readonly YogabaseClientConfiguration configuration;
     private readonly YogabaseClientOptions options;
     private readonly IYogabaseSessionStore store;
@@ -22,6 +26,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
     private YogabaseHttpTransport? transport;
     private OidcEndpoints? endpoints;
     private long sessionGeneration;
+    private int renewAfterEnrolment; // 1 once a setup began while a session was held
 
     internal YogabaseAuthClient(
         YogabaseClientConfiguration configuration,
@@ -104,16 +109,74 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         throw new InvalidOperationException("The authentication response was not handled.");
     }
 
+    // Signing out ends the session at the gateway, not only here: /auth/logout clears the identity cookie, and
+    // carrying the session's access token as a bearer also revokes the authorization its tokens belong to, so the
+    // refresh token is refused from then on (other devices stay signed in). An access token too close to its expiry
+    // to be accepted is not sent; the refresh token is revoked at the discovery document's revocation endpoint
+    // (RFC 7009) instead. Nothing is refreshed to sign out. The stored session is cleared only once the gateway has
+    // accepted both, so a failed sign-out can be repeated.
     public async Task LogoutAsync(CancellationToken cancellationToken = default)
     {
         YogabaseClient.EnsureCapability(configuration, "auth");
-        using var response = await RequireTransport().SendAsync(
+        var held = await store.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var bearer = held is not null
+            && !string.IsNullOrEmpty(held.AccessToken)
+            && held.ExpiresAt > DateTimeOffset.UtcNow + RefreshSkew
+                ? held.AccessToken
+                : null;
+        using (await RequireTransport().SendAsync(
             HttpMethod.Post,
             YogabaseRoutes.AuthLogout,
             body: null,
             authenticated: false,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            configure: bearer is null
+                ? null
+                : request => request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer))
+            .ConfigureAwait(false))
+        {
+        }
+
+        if (bearer is null && !string.IsNullOrEmpty(held?.RefreshToken))
+        {
+            await RevokeRefreshTokenAsync(held!.RefreshToken!, cancellationToken).ConfigureAwait(false);
+        }
+
         await ClearLocalSessionAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    // RFC 7009 revocation of a refresh token by this public client. A gateway that advertises no revocation endpoint
+    // predates it: its refresh token cannot be revoked and lapses on its own.
+    private async Task RevokeRefreshTokenAsync(string refreshToken, CancellationToken cancellationToken)
+    {
+        var oidc = await GetEndpointsAsync(cancellationToken).ConfigureAwait(false);
+        if (oidc.RevocationEndpoint is null)
+        {
+            return;
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, oidc.RevocationEndpoint)
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["token"] = refreshToken,
+                ["token_type_hint"] = "refresh_token",
+                ["client_id"] = configuration.OidcPublicClientId,
+            }),
+        };
+        using var response = await RequireTransport().SendExternalAsync(request, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var code = "token_revocation_failed";
+            var message = "The Yogabase authorization server did not revoke the refresh token.";
+            var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            if (payload is not null)
+            {
+                TryReadOAuthError(payload, ref code, ref message);
+            }
+
+            throw new YogabaseApiException((int)response.StatusCode, code, message);
+        }
     }
 
     public async Task ConfirmEmailAsync(
@@ -168,6 +231,13 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         CancellationToken cancellationToken = default)
     {
         YogabaseClient.EnsureCapability(configuration, "auth");
+        // Setup changes the account's security stamp, which ends every refresh token the user holds; the confirmation
+        // renews the session this client holds now, even if a refresh in between has already ended it.
+        if (await store.LoadAsync(cancellationToken).ConfigureAwait(false) is not null)
+        {
+            Volatile.Write(ref renewAfterEnrolment, 1);
+        }
+
         var response = await RequireTransport().SendAsync(
             HttpMethod.Post,
             YogabaseRoutes.AuthMfaSetup,
@@ -180,8 +250,20 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         return result;
     }
 
-    public Task ConfirmMfaAsync(string code, CancellationToken cancellationToken = default) =>
-        SendMfaCodeAsync(YogabaseRoutes.AuthMfaConfirm, code, cancellationToken);
+    // Confirming an authenticator changes the account's security stamp, so every refresh token issued before it is
+    // refused (invalid_grant) on every device. The gateway re-issues this client's identity cookie, so a client that
+    // held a session gets new tokens with it at once, as a sign-in does; one that held none (an enrolment the project
+    // required at sign-in) signs in again, now with a second factor.
+    public async Task ConfirmMfaAsync(string code, CancellationToken cancellationToken = default)
+    {
+        await SendMfaCodeAsync(YogabaseRoutes.AuthMfaConfirm, code, cancellationToken).ConfigureAwait(false);
+        var renew = Interlocked.Exchange(ref renewAfterEnrolment, 0) == 1
+            || await store.LoadAsync(cancellationToken).ConfigureAwait(false) is not null;
+        if (renew)
+        {
+            await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task VerifyMfaAsync(string code, CancellationToken cancellationToken = default) =>
         SendMfaCodeAsync(YogabaseRoutes.AuthMfaVerify, code, cancellationToken);
@@ -324,7 +406,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         var code = ReadAuthorizationResponse(options.RedirectUri, callback, state);
 
         return await ExchangeNewSessionAsync(
-            oidc.TokenEndpoint,
+            oidc,
             new Dictionary<string, string>
             {
                 ["grant_type"] = "authorization_code",
@@ -351,6 +433,22 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 throw new YogabaseApiException(202, "mfa_required", "Complete the second authentication factor: pass mfaCode.");
             }
             await VerifyMfaAsync(mfaCode, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<YogabaseSession> SignInWithRecoveryCodeAsync(
+        string email,
+        string password,
+        string recoveryCode,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateRequiredBoundedValue(recoveryCode, 256, nameof(recoveryCode));
+        if (await LoginAsync(email, password, cancellationToken).ConfigureAwait(false)
+            == YogabaseInteractiveSignInOutcome.MfaRequired)
+        {
+            await UseRecoveryCodeAsync(recoveryCode, cancellationToken).ConfigureAwait(false);
         }
 
         return await SignInWithCookieAsync(cancellationToken).ConfigureAwait(false);
@@ -403,13 +501,14 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
             var oidc = await GetEndpointsAsync(cancellationToken).ConfigureAwait(false);
             return await ExchangeTokenAsync(
-                oidc.TokenEndpoint,
+                oidc,
                 new Dictionary<string, string>
                 {
                     ["grant_type"] = "refresh_token",
                     ["client_id"] = configuration.OidcPublicClientId,
                     ["refresh_token"] = current.RefreshToken!,
                 },
+                current,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -452,29 +551,68 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         return refreshed.AccessToken;
     }
 
+    // refreshed is the stored session a refresh grant continues, or null for a new sign-in. The caller holds
+    // sessionMutationGate.
     private async Task<YogabaseSession> ExchangeTokenAsync(
-        Uri endpoint,
+        OidcEndpoints oidc,
         IReadOnlyDictionary<string, string> fields,
+        YogabaseTokenSet? refreshed,
         CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        using var request = new HttpRequestMessage(HttpMethod.Post, oidc.TokenEndpoint)
         {
             Content = new FormUrlEncodedContent(fields),
         };
         using var response = await RequireTransport().SendExternalAsync(request, cancellationToken).ConfigureAwait(false);
-        var payload = await YogabaseHttpContent.ReadBoundedStringAsync(
-            response.Content,
-            256 * 1024,
-            cancellationToken).ConfigureAwait(false);
+        var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             var code = "token_request_failed";
             var message = "The Yogabase authorization server rejected the token request.";
-            TryReadOAuthError(payload, ref code, ref message);
+            if (payload is not null)
+            {
+                TryReadOAuthError(payload, ref code, ref message);
+            }
+
+            // invalid_grant on a refresh grant says the refresh token itself is invalid, expired, revoked or already
+            // redeemed (RFC 6749 section 5.2): no later refresh can succeed, so the session ends here instead of
+            // reporting a signed-in user whose every call fails. This is also where a refresh whose 2xx answer never
+            // arrived (a cancelled call, a dropped connection) ends, when its next refresh replays the spent token.
+            // Any other refusal says nothing about the token and keeps the session.
+            if (refreshed is not null
+                && (int)response.StatusCode == 400
+                && string.Equals(code, "invalid_grant", StringComparison.Ordinal))
+            {
+                await store.ClearAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             throw new YogabaseApiException((int)response.StatusCode, code, message);
         }
 
         YogabaseTokenSet tokens;
+        try
+        {
+            tokens = payload is null
+                ? throw new YogabaseApiException(502, "token_response_invalid", "The Yogabase authorization server returned an invalid token response.")
+                : ReadTokenResponse(oidc, payload, refreshed?.Subject);
+        }
+        catch (YogabaseApiException) when (refreshed is not null)
+        {
+            // A 2xx answer to a refresh grant means the gateway has redeemed the refresh token it carried, and the
+            // gateway rotates refresh tokens with no reuse leeway: presenting the stored one again would revoke the
+            // whole grant. An answer refused here therefore ends the session instead of keeping a spent token. The
+            // sign-in generation is left alone: this is not a logout, and a sign-in in progress is the way back.
+            await store.ClearAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
+        await store.SaveAsync(tokens, cancellationToken).ConfigureAwait(false);
+        return YogabaseSession.FromTokenSet(tokens);
+    }
+
+    // refreshedSubject is the user id of the session a refresh grant continues, or null.
+    private YogabaseTokenSet ReadTokenResponse(OidcEndpoints oidc, string payload, string? refreshedSubject)
+    {
         try
         {
             using var document = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 });
@@ -489,26 +627,43 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 throw new JsonException();
             }
 
-            tokens = new YogabaseTokenSet
+            // The access token is never opened: the gateway encrypts it for itself, and to a client it is opaque.
+            // The user id is the identity token's (the token endpoint returns one for the openid scope); a refresh
+            // without one continues the same user, and one that names another user is refused (OpenID Connect
+            // Core 1.0 §12.2). The gateway serves no userinfo endpoint, so a sign-in without one names no user.
+            var subject = refreshedSubject;
+            if (root.TryGetProperty("id_token", out var idToken))
+            {
+                if (idToken.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(idToken.GetString()))
+                {
+                    throw new JsonException();
+                }
+
+                subject = ReadIdentityTokenSubject(oidc, idToken.GetString()!, accessToken);
+                if (refreshedSubject is not null && !string.Equals(subject, refreshedSubject, StringComparison.Ordinal))
+                {
+                    throw InvalidIdentityToken("names another user than the session it refreshes");
+                }
+            }
+
+            return new YogabaseTokenSet
             {
                 AccessToken = accessToken,
                 RefreshToken = OptionalString(root, "refresh_token"),
                 TokenType = "Bearer",
                 ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn),
-                Subject = TryReadJwtSubject(accessToken),
+                Subject = subject,
             };
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (exception is JsonException or FormatException or InvalidOperationException)
         {
+            // InvalidOperationException: GetString on a string that parsed but cannot be read (an escaped lone surrogate).
             throw new YogabaseApiException(502, "token_response_invalid", "The Yogabase authorization server returned an invalid token response.");
         }
-
-        await store.SaveAsync(tokens, cancellationToken).ConfigureAwait(false);
-        return YogabaseSession.FromTokenSet(tokens);
     }
 
     private async Task<YogabaseSession> ExchangeNewSessionAsync(
-        Uri endpoint,
+        OidcEndpoints oidc,
         IReadOnlyDictionary<string, string> fields,
         long expectedSessionGeneration,
         CancellationToken cancellationToken)
@@ -524,7 +679,7 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                     "The local Yogabase session changed while sign-in was in progress.");
             }
 
-            var session = await ExchangeTokenAsync(endpoint, fields, cancellationToken).ConfigureAwait(false);
+            var session = await ExchangeTokenAsync(oidc, fields, refreshed: null, cancellationToken).ConfigureAwait(false);
             Interlocked.Increment(ref sessionGeneration);
             return session;
         }
@@ -547,17 +702,18 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
         {
             throw new YogabaseApiException((int)response.StatusCode, "oidc_discovery_unavailable", "Yogabase OIDC discovery is unavailable.");
         }
-        var payload = await YogabaseHttpContent.ReadBoundedStringAsync(
-            response.Content,
-            256 * 1024,
-            cancellationToken).ConfigureAwait(false);
+        var payload = await ReadBoundedTextAsync(response.Content, cancellationToken).ConfigureAwait(false);
         try
         {
-            using var document = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 32 });
+            using var document = JsonDocument.Parse(payload ?? throw new JsonException(), new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
-            var issuer = new Uri(RequiredString(root, "issuer"), UriKind.Absolute);
+            var issuerIdentifier = RequiredString(root, "issuer");
+            var issuer = new Uri(issuerIdentifier, UriKind.Absolute);
             var authorization = new Uri(RequiredString(root, "authorization_endpoint"), UriKind.Absolute);
             var token = new Uri(RequiredString(root, "token_endpoint"), UriKind.Absolute);
+            var revocation = root.TryGetProperty("revocation_endpoint", out _)
+                ? new Uri(RequiredString(root, "revocation_endpoint"), UriKind.Absolute)
+                : null;
             if (!string.Equals(issuer.AbsoluteUri.TrimEnd('/'), configuration.OidcAuthority.TrimEnd('/'), StringComparison.Ordinal)
                 || !SameOrigin(issuer, authorization)
                 || !SameOrigin(issuer, token)
@@ -569,16 +725,23 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
                 || !string.IsNullOrEmpty(token.Query)
                 || !string.IsNullOrEmpty(token.Fragment)
                 || !string.Equals(token.AbsolutePath, YogabaseRoutes.OidcTokenPath, StringComparison.Ordinal)
+                || revocation is not null
+                    && (!SameOrigin(issuer, revocation)
+                        || !string.IsNullOrEmpty(revocation.UserInfo)
+                        || !string.IsNullOrEmpty(revocation.Query)
+                        || !string.IsNullOrEmpty(revocation.Fragment)
+                        || !string.Equals(revocation.AbsolutePath, YogabaseRoutes.OidcRevocationPath, StringComparison.Ordinal))
                 || issuer.Scheme != Uri.UriSchemeHttps && !(options.AllowInsecureLoopback && issuer.IsLoopback))
             {
                 throw new JsonException();
             }
 
-            endpoints = new OidcEndpoints(authorization, token);
+            endpoints = new OidcEndpoints(issuerIdentifier, authorization, token, revocation);
             return endpoints;
         }
-        catch (Exception exception) when (exception is JsonException or UriFormatException)
+        catch (Exception exception) when (exception is JsonException or UriFormatException or InvalidOperationException)
         {
+            // InvalidOperationException: GetString on a string that parsed but cannot be read (an escaped lone surrogate).
             throw new YogabaseApiException(502, "oidc_discovery_invalid", "Yogabase OIDC discovery returned an invalid document.");
         }
     }
@@ -798,29 +961,169 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
             code = OptionalString(document.RootElement, "error") ?? code;
             message = OptionalString(document.RootElement, "error_description") ?? message;
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
+            // A refusal whose body is not a readable OAuth error keeps its status and the code and message given.
         }
     }
 
-    private static string? TryReadJwtSubject(string token)
+    // A discovery or token answer's body as text, or null when it is larger than such an answer may be or is not
+    // UTF-8. The caller names the refusal: nothing of the body is quoted in it.
+    private static async Task<string?> ReadBoundedTextAsync(HttpContent content, CancellationToken cancellationToken)
     {
         try
         {
-            var parts = token.Split('.');
-            if (parts.Length != 3)
-            {
-                return null;
-            }
-            var payload = parts[1].Replace('-', '+').Replace('_', '/');
-            payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
-            using var document = JsonDocument.Parse(Convert.FromBase64String(payload));
-            return OptionalString(document.RootElement, "sub");
+            return await YogabaseHttpContent.ReadBoundedStringAsync(content, 256 * 1024, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is FormatException or JsonException)
+        catch (Exception exception) when (exception is System.IO.InvalidDataException or DecoderFallbackException)
         {
             return null;
         }
+    }
+
+    // The user id an identity token names (OpenID Connect Core 1.0 §2), for display and correlation, never for an
+    // authorization decision: the gateway makes those from the access token. The token came straight from the
+    // issuer's token endpoint over this exchange's own connection, which §3.1.3.7 accepts in place of checking its
+    // signature, and this client holds no keys, so the signature is not checked. What ties the token to this client
+    // and this exchange is: a compact JWS (never unsecured or encrypted) under an asymmetric algorithm, the
+    // discovered issuer exactly, this client as its audience and authorized party, and, when the token carries its
+    // hash (at_hash), the access token beside it. Its times are not compared with this device's clock, so a wrong
+    // clock cannot fail a sign-in the gateway accepted. Anything else refuses the token response; nothing is stored.
+    private string ReadIdentityTokenSubject(OidcEndpoints oidc, string idToken, string accessToken)
+    {
+        var parts = idToken.Length <= MaximumIdentityTokenLength ? idToken.Split('.') : Array.Empty<string>();
+        if (parts.Length != 3 || parts.Any(static part => part.Length == 0))
+        {
+            throw InvalidIdentityToken("is not a signed JWT of a bounded size");
+        }
+
+        try
+        {
+            using var header = ParseJsonObject(parts[0]);
+            using var payload = ParseJsonObject(parts[1]);
+            var hash = TokenHashFor(OptionalString(header.RootElement, "alg"))
+                ?? throw InvalidIdentityToken("is not signed with an asymmetric algorithm");
+            var claims = payload.RootElement;
+            if (!string.Equals(OptionalString(claims, "iss"), oidc.Issuer, StringComparison.Ordinal))
+            {
+                throw InvalidIdentityToken("names another issuer");
+            }
+
+            var clientId = configuration.OidcPublicClientId;
+            var audiences = ReadAudiences(claims);
+            var hasAuthorizedParty = claims.TryGetProperty("azp", out var authorizedParty);
+            if (!audiences.Contains(clientId, StringComparer.Ordinal)
+                || audiences.Count > 1 && !hasAuthorizedParty
+                || hasAuthorizedParty
+                    && (authorizedParty.ValueKind != JsonValueKind.String
+                        || !string.Equals(authorizedParty.GetString(), clientId, StringComparison.Ordinal)))
+            {
+                throw InvalidIdentityToken("was not issued to this client");
+            }
+
+            var subject = OptionalString(claims, "sub");
+            if (string.IsNullOrWhiteSpace(subject)
+                || subject!.Length > MaximumSubjectLength
+                || !string.Equals(subject, subject.Trim(), StringComparison.Ordinal))
+            {
+                throw InvalidIdentityToken("names no usable user id");
+            }
+
+            if (claims.TryGetProperty("at_hash", out var accessTokenHash)
+                && (accessTokenHash.ValueKind != JsonValueKind.String
+                    || !string.Equals(accessTokenHash.GetString(), LeftHalfHash(hash, accessToken), StringComparison.Ordinal)))
+            {
+                throw InvalidIdentityToken("belongs to another access token");
+            }
+
+            return subject;
+        }
+        catch (Exception exception) when (exception is JsonException or FormatException or InvalidOperationException)
+        {
+            // The segments are parsed as raw bytes, and System.Text.Json checks a string's UTF-8 and surrogates only when
+            // it is read: GetString throws InvalidOperationException for one that is not UTF-8 or holds a lone surrogate.
+            throw InvalidIdentityToken("is not readable");
+        }
+    }
+
+    private static YogabaseApiException InvalidIdentityToken(string reason) => new(
+        502,
+        "id_token_invalid",
+        $"The Yogabase authorization server returned an identity token that {reason}.");
+
+    // One base64url segment of a compact JWT, as a JSON object.
+    private static JsonDocument ParseJsonObject(string segment)
+    {
+        var document = JsonDocument.Parse(Base64UrlDecode(segment), new JsonDocumentOptions { MaxDepth = 16 });
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            throw new JsonException();
+        }
+
+        return document;
+    }
+
+    private static byte[] Base64UrlDecode(string value)
+    {
+        if (value.Length % 4 == 1
+            || value.Any(static character => !(character is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_')))
+        {
+            throw new FormatException();
+        }
+
+        var base64 = value.Replace('-', '+').Replace('_', '/');
+        return Convert.FromBase64String(base64.PadRight(base64.Length + (4 - base64.Length % 4) % 4, '='));
+    }
+
+    // aud is one string or an array of strings (RFC 7519 §4.1.3); any other shape names no audience.
+    private static List<string> ReadAudiences(JsonElement claims)
+    {
+        var audiences = new List<string>();
+        if (!claims.TryGetProperty("aud", out var audience))
+        {
+            return audiences;
+        }
+        if (audience.ValueKind == JsonValueKind.String)
+        {
+            audiences.Add(audience.GetString()!);
+            return audiences;
+        }
+        if (audience.ValueKind != JsonValueKind.Array)
+        {
+            return audiences;
+        }
+
+        foreach (var item in audience.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return new List<string>();
+            }
+            audiences.Add(item.GetString()!);
+        }
+        return audiences;
+    }
+
+    // The hash behind an at_hash, by the identity token's signing algorithm: the asymmetric JWS algorithms only.
+    // "none" is unsigned, and an HMAC would be keyed with a client secret that a public client does not have.
+    private static HashAlgorithmName? TokenHashFor(string? algorithm) => algorithm switch
+    {
+        "RS256" or "PS256" or "ES256" => HashAlgorithmName.SHA256,
+        "RS384" or "PS384" or "ES384" => HashAlgorithmName.SHA384,
+        "RS512" or "PS512" or "ES512" => HashAlgorithmName.SHA512,
+        _ => null,
+    };
+
+    // OpenID Connect Core 1.0 §3.1.3.6: base64url of the left half of the hash of the access token's ASCII octets.
+    private static string LeftHalfHash(HashAlgorithmName name, string accessToken)
+    {
+        using var hash = IncrementalHash.CreateHash(name);
+        hash.AppendData(Encoding.ASCII.GetBytes(accessToken));
+        var digest = hash.GetHashAndReset();
+        var half = new byte[digest.Length / 2];
+        Array.Copy(digest, half, half.Length);
+        return Base64Url(half);
     }
 
     private static bool SameOrigin(Uri left, Uri right) =>
@@ -835,14 +1138,20 @@ internal sealed class YogabaseAuthClient : IYogabaseAuth, IDisposable
 
     private sealed class OidcEndpoints
     {
-        internal OidcEndpoints(Uri authorizationEndpoint, Uri tokenEndpoint)
+        internal OidcEndpoints(string issuer, Uri authorizationEndpoint, Uri tokenEndpoint, Uri? revocationEndpoint)
         {
+            Issuer = issuer;
             AuthorizationEndpoint = authorizationEndpoint;
             TokenEndpoint = tokenEndpoint;
+            RevocationEndpoint = revocationEndpoint;
         }
 
+        // The discovery document's issuer identifier, verbatim: an identity token's iss must equal it exactly.
+        internal string Issuer { get; }
         internal Uri AuthorizationEndpoint { get; }
         internal Uri TokenEndpoint { get; }
+        // Null for a gateway that advertises none.
+        internal Uri? RevocationEndpoint { get; }
     }
 
     private sealed class ExternalStartResponse

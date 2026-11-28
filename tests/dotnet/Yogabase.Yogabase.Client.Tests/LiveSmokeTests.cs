@@ -29,6 +29,7 @@ public sealed class LiveSmokeTests
         await using var client = await YogabaseClient.CreateAsync(new Uri(Env("GATEWAY")!), Env("PUBLISHABLE_KEY")!, options, cancellationToken);
         var session = await client.Auth.SignInWithPasswordAsync(Env("EMAIL")!, Env("PASSWORD")!, cancellationToken: cancellationToken);
         Assert.False(string.IsNullOrEmpty(session.AccessToken));
+        Assert.False(string.IsNullOrWhiteSpace(session.Subject)); // from the identity token: the access token is encrypted
 
         // Subscribe before the function runs so its message cannot be missed.
         var topic = Env("TOPIC");

@@ -314,5 +314,140 @@ class ExternalSignInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.paths.count("/auth/external/google/callback"), 1)
 
 
+TOKENS = {"access_token": "access-9", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "refresh-9"}
+
+# Answers that claim success but are not a usable token response, as raw bodies: not JSON, bytes that are not UTF-8, JSON that is
+# not an object, a member of the wrong type, a lifetime outside 1 second to a day (Python's json also reads NaN and Infinity), and
+# a token that is not printable ASCII (RFC 6749 appendix A.12), here an escaped lone surrogate no header or form could carry.
+UNUSABLE_TOKEN_ANSWERS = {
+    "not JSON": b"<html>bad gateway</html>",
+    "not UTF-8": b'{"a":"\xff"}',
+    "empty": b"",
+    "null": b"null",
+    "an array": b"[]",
+    "a string": b'"access-9"',
+    "no access token": json.dumps({"token_type": "Bearer", "expires_in": 3600}).encode(),
+    "a numeric access token": json.dumps({**TOKENS, "access_token": 42}).encode(),
+    "an empty access token": json.dumps({**TOKENS, "access_token": ""}).encode(),
+    "a lone surrogate in the access token": json.dumps({**TOKENS, "access_token": "MARK"}).replace("MARK", "\\ud800").encode(),
+    "a lone surrogate in the refresh token": json.dumps({**TOKENS, "refresh_token": "MARK"}).replace("MARK", "\\ud800").encode(),
+    "a numeric refresh token": json.dumps({**TOKENS, "refresh_token": 7}).encode(),
+    "no token type": json.dumps({key: value for key, value in TOKENS.items() if key != "token_type"}).encode(),
+    "another token type": json.dumps({**TOKENS, "token_type": "mac"}).encode(),
+    "a lifetime as text": json.dumps({**TOKENS, "expires_in": "3600"}).encode(),
+    "a lifetime of zero": json.dumps({**TOKENS, "expires_in": 0}).encode(),
+    "a negative lifetime": json.dumps({**TOKENS, "expires_in": -5}).encode(),
+    "a lifetime beyond a day": json.dumps({**TOKENS, "expires_in": 86401}).encode(),
+    "a lifetime that is no number of seconds": json.dumps({**TOKENS, "expires_in": 0.5}).encode(),
+    "a boolean lifetime": json.dumps({**TOKENS, "expires_in": True}).encode(),
+    "an unbounded lifetime": json.dumps(TOKENS).replace("3600", "1e999").encode(),
+    "a lifetime that is not a number": json.dumps(TOKENS).replace("3600", "NaN").encode(),
+}
+
+
+def raw(body: bytes, status: int = 200) -> httpx.Response:
+    return httpx.Response(status, content=body, headers={"Content-Type": "application/json"})
+
+
+class Scripted(Gateway):
+    """A gateway whose ``answers`` replace a route: keyed by path, ``"config"`` for the client configuration, ``"token"`` for the
+    code exchange and ``"refresh"`` for a refresh grant, each a function of no arguments giving the response."""
+
+    def __init__(self, answers, **options) -> None:
+        super().__init__(**options)
+        self.answers = answers
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        key = path
+        if path.startswith("/v1/client-config/"):
+            key = "config"
+        elif path == "/connect/token":
+            key = "refresh" if b"grant_type=refresh_token" in request.content else "token"
+        if key not in self.answers:
+            return super().__call__(request)
+        self.requests.append(request)
+        return self.answers[key]()
+
+    @property
+    def refreshes(self) -> list[str]:
+        """The refresh token each refresh grant carried, in order."""
+        forms = [parse_qs(request.content.decode()) for request in self.requests if request.url.path == "/connect/token"]
+        return [form["refresh_token"][0] for form in forms if form["grant_type"] == ["refresh_token"]]
+
+
+class TokenAnswerTests(unittest.IsolatedAsyncioTestCase):
+    """What an unusable answer and a refused refresh do to the session. The gateway rotates refresh tokens with no reuse
+    leeway: once it answers a refresh with a 200 it has redeemed the token sent, and presenting it again revokes the grant."""
+
+    async def refusal_of(self, call, status: int, code: str, name: str) -> None:
+        try:
+            await call()
+        except YogabaseAuthError as error:
+            self.assertEqual((error.status, error.code), (status, code), name)
+            return
+        self.fail(f"{name}: no refusal")
+
+    async def test_an_unusable_token_answer_is_refused_by_name_on_sign_in(self) -> None:
+        for name, body in UNUSABLE_TOKEN_ANSWERS.items():
+            async with http_for(Scripted({"token": lambda body=body: raw(body)})) as http:
+                await self.refusal_of(lambda: sign_in(http), 502, "token_response_invalid", name)
+
+    async def test_a_refresh_answer_the_client_refuses_ends_the_session_and_its_spent_token_is_not_sent_again(self) -> None:
+        for name, body in UNUSABLE_TOKEN_ANSWERS.items():
+            gateway = Scripted({"refresh": lambda body=body: raw(body)}, expires_in=30)  # inside the one-minute skew, so already due
+            async with http_for(gateway) as http:
+                session = await sign_in(http)
+                await self.refusal_of(session.get_access_token, 502, "token_response_invalid", name)
+                self.assertEqual((session.access_token, session.refresh_token), ("", None), name)
+                await self.refusal_of(session.get_access_token, 401, "authentication_required", name)
+                request = RequestInformation(Method.GET, f"{GATEWAY}/v1/servers")
+                await self.refusal_of(lambda: session.authenticate_request(request), 401, "authentication_required", name)
+            self.assertEqual(gateway.refreshes, ["refresh-1"], name)
+
+    async def test_a_refresh_refused_as_invalid_grant_ends_the_session(self) -> None:
+        gateway = Scripted({"refresh": lambda: httpx.Response(400, json={"error": "invalid_grant", "error_description": "The refresh token is no longer valid."})}, expires_in=30)
+        async with http_for(gateway) as http:
+            session = await sign_in(http)
+            await self.refusal_of(session.get_access_token, 400, "invalid_grant", "first")
+            await self.refusal_of(session.get_access_token, 401, "authentication_required", "second")
+        self.assertEqual((session.access_token, session.refresh_token, gateway.refreshes), ("", None, ["refresh-1"]))
+
+    async def test_any_other_refusal_of_a_refresh_keeps_the_session(self) -> None:
+        kept = [(400, {"error": "invalid_request"}, "invalid_request"), (400, {"error": 42}, "request_failed"), (401, {"error": "invalid_grant"}, "invalid_grant"),
+                (500, {"error": "invalid_grant"}, "invalid_grant"), (503, {}, "request_failed")]
+        for status, body, code in kept:
+            gateway = Scripted({"refresh": lambda: httpx.Response(status, json=body)}, expires_in=30)
+            async with http_for(gateway) as http:
+                session = await sign_in(http)
+                await self.refusal_of(session.get_access_token, status, code, f"{status} {code}")
+                self.assertEqual((session.access_token, session.refresh_token), ("access-1", "refresh-1"))
+                del gateway.answers["refresh"]
+                self.assertEqual(await session.get_access_token(), "access-2")
+            self.assertEqual(gateway.refreshes, ["refresh-1", "refresh-1"])
+
+    async def test_an_unusable_configuration_or_discovery_answer_is_refused_by_name_before_the_password_is_sent(self) -> None:
+        unusable = [
+            ("config", b"not json"), ("config", b"null"), ("config", b"[]"),
+            ("config", json.dumps({**CONFIG, "oidcRedirectUris": []}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcRedirectUris": REDIRECT}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcRedirectUris": [7]}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcScopes": "openid"}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcScopes": ["openid", 7]}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcPublicClientId": 7}).encode()),
+            ("config", json.dumps({**CONFIG, "projectId": None}).encode()),
+            ("config", json.dumps({**CONFIG, "oidcDiscoveryEndpoint": 7}).encode()),
+            ("/.well-known/openid-configuration", b"not json"),
+            ("/.well-known/openid-configuration", b"null"),
+            ("/.well-known/openid-configuration", json.dumps({**DISCOVERY, "authorization_endpoint": 7}).encode()),
+            ("/.well-known/openid-configuration", json.dumps({**DISCOVERY, "token_endpoint": None}).encode()),
+        ]
+        for route, body in unusable:
+            gateway = Scripted({route: lambda body=body: raw(body)})
+            async with http_for(gateway) as http:
+                await self.refusal_of(lambda: sign_in(http), 502, "response_invalid", f"{route} {body!r}")
+            self.assertNotIn("/auth/login", gateway.paths, f"{route} {body!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

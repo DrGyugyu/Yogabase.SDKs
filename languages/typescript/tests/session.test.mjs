@@ -262,3 +262,108 @@ test("a callback that needs MFA is reported by name and finishes with the code, 
     assert.equal(calls.find(call => call.path === "/connect/authorize").cookie, `${IDENTITY}=signed-in`);
     assert.equal(await session.accessToken(), "access-1");
 });
+
+// An answer that claims success but is not a usable token response, as raw bodies: not JSON, bytes that are not UTF-8,
+// JSON that is not an object, a member of the wrong type, a lifetime outside 1 second to a day, and a token that is
+// not printable ASCII (RFC 6749 appendix A.12), here an escaped lone surrogate no header could carry.
+const UNUSABLE_TOKEN_ANSWERS = [
+    ["not JSON", "<html>bad gateway</html>"],
+    ["not UTF-8", new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d])],
+    ["empty", ""],
+    ["null", "null"],
+    ["an array", "[]"],
+    ["a string", "\"access-1\""],
+    ["no access token", JSON.stringify({ token_type: "Bearer", expires_in: 3600 })],
+    ["a numeric access token", JSON.stringify({ ...TOKENS, access_token: 42 })],
+    ["a lone surrogate in the access token", JSON.stringify({ ...TOKENS, access_token: "MARK" }).replace("MARK", "\\ud800")],
+    ["a lone surrogate in the refresh token", JSON.stringify({ ...TOKENS, refresh_token: "MARK" }).replace("MARK", "\\ud800")],
+    ["a numeric token type", JSON.stringify({ ...TOKENS, token_type: 1 })],
+    ["another token type", JSON.stringify({ ...TOKENS, token_type: "mac" })],
+    ["a lifetime as text", JSON.stringify({ ...TOKENS, expires_in: "3600" })],
+    ["a lifetime of zero", JSON.stringify({ ...TOKENS, expires_in: 0 })],
+    ["a lifetime beyond a day", JSON.stringify({ ...TOKENS, expires_in: 86401 })],
+    ["a lifetime that is no number of seconds", JSON.stringify({ ...TOKENS, expires_in: 0.5 })],
+    ["an unbounded lifetime", JSON.stringify(TOKENS).replace("3600", "1e999")],
+];
+const raw = (body, status = 200) => new Response(body, { status, headers: { "Content-Type": "application/json" } });
+
+test("a token answer that is not a usable token response is refused by name on sign-in, and nothing is kept", async () => {
+    for (const [name, body] of UNUSABLE_TOKEN_ANSWERS) {
+        const { session } = gateway({ "/connect/token": () => raw(body) });
+        await assert.rejects(signIn(session), refusedWith(502, "token_response_invalid"), name);
+        await assert.rejects(session.accessToken(), refusedWith(401, "authentication_required"), name);
+    }
+});
+
+// A session whose first access token is about to expire, so the next accessToken() refreshes; `refresh` answers it.
+async function expiring(refresh) {
+    let requests = 0;
+    const made = gateway({
+        "/connect/token": call => (requests += 1) === 1 ? json({ ...TOKENS, expires_in: 30 }) : refresh(call),
+    });
+    await signIn(made.session);
+    return { ...made, refreshes: () => made.calls.filter(call => call.path === "/connect/token").slice(1).map(call => new URLSearchParams(call.body).get("refresh_token")) };
+}
+
+test("a refresh answer the client refuses ends the session, and its spent refresh token is never sent again", async () => {
+    for (const [name, body] of UNUSABLE_TOKEN_ANSWERS) {
+        const { session, refreshes } = await expiring(() => raw(body));
+        await assert.rejects(session.accessToken(), refusedWith(502, "token_response_invalid"), name);
+        await assert.rejects(session.accessToken(), refusedWith(401, "authentication_required"), name);
+        assert.deepEqual(refreshes(), ["refresh-1"], name);
+    }
+});
+
+test("a refresh the gateway refuses as invalid_grant ends the session; any other refusal keeps it", async () => {
+    const { session, refreshes } = await expiring(() => json({ error: "invalid_grant", error_description: "The refresh token is no longer valid." }, 400));
+    await assert.rejects(session.accessToken(), refusedWith(400, "invalid_grant"));
+    await assert.rejects(session.accessToken(), refusedWith(401, "authentication_required"));
+    assert.deepEqual(refreshes(), ["refresh-1"]);
+
+    const kept = [
+        [400, { error: "invalid_request" }, "invalid_request"],
+        [400, { error: 42 }, "request_failed"],
+        [401, { error: "invalid_grant" }, "invalid_grant"],
+        [500, { error: "invalid_grant" }, "invalid_grant"],
+        [503, {}, "request_failed"],
+    ];
+    for (const [status, body, code] of kept) {
+        let answer = () => json(body, status);
+        const { session, refreshes } = await expiring(call => answer(call));
+        await assert.rejects(session.accessToken(), refusedWith(status, code), `${status} ${code}`);
+        answer = () => json({ ...TOKENS, access_token: "access-2", refresh_token: "refresh-2" });
+        assert.equal(await session.accessToken(), "access-2", `${status} ${code}`);
+        assert.deepEqual(refreshes(), ["refresh-1", "refresh-1"], `${status} ${code}`);
+    }
+});
+
+test("a refused sign-in on a session that already holds tokens keeps them", async () => {
+    let answer = () => json(TOKENS);
+    const { session } = gateway({ "/connect/token": () => answer() });
+    await signIn(session);
+    answer = () => raw("not json");
+    await assert.rejects(signIn(session), refusedWith(502, "token_response_invalid"));
+    assert.equal(await session.accessToken(), "access-1");
+});
+
+test("a client configuration or discovery answer that cannot be used is refused by name before the password is sent", async () => {
+    const config = { projectId: PROJECT, oidcPublicClientId: "native", oidcRedirectUris: [REDIRECT], oidcScopes: ["openid"], oidcDiscoveryEndpoint: `${GATEWAY}/.well-known/openid-configuration` };
+    const unusable = [
+        ["/v1/client-config/sy_pub_test", "not json"],
+        ["/v1/client-config/sy_pub_test", "null"],
+        ["/v1/client-config/sy_pub_test", "[]"],
+        ["/v1/client-config/sy_pub_test", JSON.stringify({ ...config, oidcRedirectUris: ["not a uri"] })],
+        ["/v1/client-config/sy_pub_test", JSON.stringify({ ...config, oidcRedirectUris: "com.yogabase.app:/oauth/callback" })],
+        ["/v1/client-config/sy_pub_test", JSON.stringify({ ...config, oidcScopes: "openid" })],
+        ["/v1/client-config/sy_pub_test", JSON.stringify({ ...config, oidcDiscoveryEndpoint: "not a url" })],
+        ["/.well-known/openid-configuration", "not json"],
+        ["/.well-known/openid-configuration", "null"],
+        ["/.well-known/openid-configuration", JSON.stringify({ authorization_endpoint: "not a url", token_endpoint: `${GATEWAY}/connect/token` })],
+        ["/.well-known/openid-configuration", JSON.stringify({ authorization_endpoint: `${GATEWAY}/connect/authorize`, token_endpoint: 7 })],
+    ];
+    for (const [path, body] of unusable) {
+        const { paths, session } = gateway({ [path]: () => raw(body) });
+        await assert.rejects(signIn(session), refusedWith(502, "oidc_discovery_invalid"), `${path} ${body}`);
+        assert.ok(!paths().includes("/auth/login"), `${path} ${body}`);
+    }
+});

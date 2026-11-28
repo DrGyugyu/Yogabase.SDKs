@@ -474,7 +474,8 @@ public sealed class YogabaseRuntimeHostClientTests
     [InlineData("RUNTIME_HOST_WRONG_GENERATION", 403)]
     [InlineData("RUNTIME_HOST_INVALID_TRANSITION", 409)]
     [InlineData("RUNTIME_HOST_READINESS_EVIDENCE_REQUIRED", 409)]
-    // Same status as a pending refusal, and a retry hint in the body: only the code decides.
+    // Same status as a pending refusal, and a retry hint in the body: only the code decides. It is
+    // retryable (below), but not the refusal this wait is for.
     [InlineData("RUNTIME_HOST_UNAVAILABLE", 503)]
     public async Task ReadyAsyncDoesNotRetryStaleEpochOrShutdownInProgress(string code, int statusCode)
     {
@@ -645,6 +646,37 @@ public sealed class YogabaseRuntimeHostClientTests
         Assert.Contains($"{statusCode} UNKNOWN", exception.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task AnUnavailableRefusalIsRetryableWithNoHintAndIsNotWaitedOutLikeAnInstancePendingRefusal()
+    {
+        // The self-scoped contract of 2026-11-26: an open-gate build answers 503 RUNTIME_HOST_UNAVAILABLE
+        // to a call of any operation it could not complete; the code is retryable and carries no
+        // retryAfterSeconds. It reaches the caller marked so, from every operation.
+        var callCount = 0;
+        var handler = new ScriptedHandler((_, _) =>
+        {
+            Interlocked.Increment(ref callCount);
+            return Task.FromResult(Json(
+                HttpStatusCode.ServiceUnavailable,
+                "{\"code\":\"RUNTIME_HOST_UNAVAILABLE\",\"detail\":\"The call could not be completed; repeat it.\"}"));
+        });
+        var recordedDelays = new List<TimeSpan>();
+        await using var client = PendingClient(handler, startupPendingBudget: TimeSpan.FromSeconds(60), recordedDelays);
+
+        foreach (var verb in new[] { "heartbeat", "ready", "reserve", "shutdown", "assignments" })
+        {
+            var exception = await Assert.ThrowsAsync<YogabaseRuntimeHostException>(
+                () => CallAsync(client, verb, TestContext.Current.CancellationToken));
+
+            Assert.Equal(("RUNTIME_HOST_UNAVAILABLE", HttpStatusCode.ServiceUnavailable), (exception.Code, exception.StatusCode));
+            Assert.True(exception.IsRetryable, verb);
+            Assert.Null(exception.RetryAfterSeconds);
+        }
+
+        Assert.Equal(5, Volatile.Read(ref callCount));
+        Assert.Empty(recordedDelays);
+    }
+
     [Theory]
     [InlineData(429)]
     [InlineData(504)]
@@ -749,7 +781,7 @@ public sealed class YogabaseRuntimeHostClientTests
     }
 
     [Fact]
-    public async Task OnlyTheInstancePendingCodeIsRetryableAmongTheCodedRefusals()
+    public async Task OnlyThePendingAndUnavailableCodesAreRetryableAmongTheCodedRefusals()
     {
         var pending = await Assert.ThrowsAsync<YogabaseRuntimeHostException>(async () =>
         {
@@ -768,6 +800,12 @@ public sealed class YogabaseRuntimeHostClientTests
         Assert.True(pending.IsRetryable);
         Assert.False(terminal.IsRetryable);
         Assert.False(new YogabaseRuntimeHostException("no status").IsRetryable);
+        Assert.True(new YogabaseRuntimeHostException(
+            HttpStatusCode.ServiceUnavailable,
+            "RUNTIME_HOST_UNAVAILABLE",
+            "{\"code\":\"RUNTIME_HOST_UNAVAILABLE\",\"detail\":\"x\"}").IsRetryable);
+        // The code decides, not the status: a 503 that names no code is not retryable.
+        Assert.False(new YogabaseRuntimeHostException(HttpStatusCode.ServiceUnavailable, "UNKNOWN", "{}").IsRetryable);
     }
 
     [Fact]
@@ -1049,6 +1087,9 @@ public sealed class YogabaseRuntimeHostClientTests
                     // No answer within the request timeout: the client's own timeout, retryable.
                     await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
                     return Json(HttpStatusCode.OK, PageOf([], "5"));
+                case 7:
+                    // The call could not be completed; repeat it (retryable since 2026-11-26).
+                    return Json(HttpStatusCode.ServiceUnavailable, "{\"code\":\"RUNTIME_HOST_UNAVAILABLE\",\"detail\":\"x\"}");
                 default:
                     return Json(HttpStatusCode.OK, PageOf([(6, "Ready")], "6"));
             }
@@ -1060,7 +1101,7 @@ public sealed class YogabaseRuntimeHostClientTests
 
         Assert.Equal([1L, 6L], events.Select(item => item.Sequence));
         Assert.Equal(
-            ["", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5"],
+            ["", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5", "?resumeToken=5"],
             queries);
         Assert.Empty(reported);
     }

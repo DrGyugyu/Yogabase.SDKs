@@ -22,6 +22,10 @@ Future<void> main() async {
   await _anExternalRedirectThatDoesNotCheckOutMakesNoRequestAfterTheStart();
   await _externalRefusalsKeepTheGatewaysCode();
   await _externalMfaCompletesWithTheCodeAndNeverResendsTheCallback();
+  await _anUnusableTokenAnswerIsRefusedByNameOnSignIn();
+  await _aRefreshAnswerTheClientRefusesEndsTheSessionAndItsSpentTokenIsNotSentAgain();
+  await _aRefreshRefusedAsInvalidGrantEndsTheSessionAndAnyOtherRefusalKeepsIt();
+  await _anUnusableConfigurationOrDiscoveryAnswerIsRefusedByNameBeforeThePasswordIsSent();
   print('dart sign-in source checks: PASS');
 }
 
@@ -54,6 +58,16 @@ class _Gateway {
   String discoveryUrl = '$_gateway/.well-known/openid-configuration';
   int issued = 0;
   String challenge = '';
+
+  /// Scripted answers that replace a route: keyed by path, or `refresh` for a refresh grant and `token` for the code exchange.
+  final answers = <String, http.Response Function()>{};
+
+  /// The refresh token each refresh grant carried, in order.
+  List<String?> get refreshes => [
+        for (final request in requests)
+          if (request.url.path == '/connect/token' && Uri.splitQueryString(request.body)['grant_type'] == 'refresh_token')
+            Uri.splitQueryString(request.body)['refresh_token'],
+      ];
   final startChallenges = <String, String>{}; // state -> the challenge its start received
   final requests = <http.Request>[];
 
@@ -68,6 +82,8 @@ class _Gateway {
   Future<http.Response> handle(http.Request request) async {
     await Future<void>.delayed(Duration.zero); // yield as real I/O does, so concurrent callers interleave
     requests.add(request);
+    final scripted = answers[request.url.path != '/connect/token' ? request.url.path : request.body.contains('grant_type=refresh_token') ? 'refresh' : 'token'];
+    if (scripted != null) return scripted();
     switch (request.url.path) {
       case '/v1/client-config/sy_pub_key':
         return _reply(200, {'projectId': _project, 'oidcPublicClientId': 'client-1', 'oidcRedirectUris': [_redirect], 'oidcScopes': ['openid', 'offline_access'], 'oidcDiscoveryEndpoint': discoveryUrl});
@@ -323,6 +339,126 @@ Future<void> _externalMfaCompletesWithTheCodeAndNeverResendsTheCallback() async 
   final session = await completeExternalSignIn(pending, redirect, mfaCode: '123456'); // the 2fa cookie rides along from the callback's answer
   _expect(await session.getAccessToken() == 'access-1', 'mfa sign-in');
   _expect(gateway.paths.where((path) => path == '/auth/external/google/callback').length == 1, 'the spent code is sent once');
+}
+
+const _tokens = {'access_token': 'access-9', 'token_type': 'Bearer', 'expires_in': 3600, 'refresh_token': 'refresh-9'};
+
+http.Response _raw(List<int> body, [int status = 200]) => http.Response.bytes(body, status, headers: {'content-type': 'application/json'});
+http.Response _text(String body) => _raw(utf8.encode(body));
+
+/// Answers that claim success but are not a usable token response: not JSON, bytes that are not UTF-8, JSON that is not an
+/// object, a member of the wrong type, a lifetime that is not a whole number of seconds from 1 to a day, and a token that
+/// is not printable ASCII (RFC 6749 appendix A.12), here an escaped lone surrogate no header or form could carry.
+final _unusableTokenAnswers = <String, http.Response Function()>{
+  'not JSON': () => _text('<html>bad gateway</html>'),
+  'not UTF-8': () => _raw([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]),
+  'empty': () => _text(''),
+  'null': () => _text('null'),
+  'an array': () => _text('[]'),
+  'a string': () => _text('"access-9"'),
+  'no access token': () => _text(jsonEncode({'token_type': 'Bearer', 'expires_in': 3600})),
+  'a numeric access token': () => _text(jsonEncode({..._tokens, 'access_token': 42})),
+  'a lone surrogate in the access token': () => _text(jsonEncode({..._tokens, 'access_token': 'MARK'}).replaceFirst('MARK', r'\ud800')),
+  'a lone surrogate in the refresh token': () => _text(jsonEncode({..._tokens, 'refresh_token': 'MARK'}).replaceFirst('MARK', r'\ud800')),
+  'a numeric refresh token': () => _text(jsonEncode({..._tokens, 'refresh_token': 7})),
+  'a numeric token type': () => _text(jsonEncode({..._tokens, 'token_type': 1})),
+  'a lifetime as text': () => _text(jsonEncode({..._tokens, 'expires_in': '3600'})),
+  'a negative lifetime': () => _text(jsonEncode({..._tokens, 'expires_in': -5})),
+  'a lifetime beyond a day': () => _text(jsonEncode({..._tokens, 'expires_in': 86401})),
+  'a lifetime that is no number of seconds': () => _text(jsonEncode({..._tokens, 'expires_in': 0.5})),
+  'an unbounded lifetime': () => _text(jsonEncode(_tokens).replaceFirst('3600', '1e999')),
+};
+
+/// What [call] was refused with, as `status code`, or what it threw or returned instead.
+Future<String> _outcome(Future<Object?> Function() call) async {
+  try {
+    return 'returned ${await call()}';
+  } on YogabaseAuthException catch (error) {
+    return '${error.status} ${error.code}';
+  } catch (error) {
+    return 'threw ${error.runtimeType}';
+  }
+}
+
+Future<void> _anUnusableTokenAnswerIsRefusedByNameOnSignIn() async {
+  for (final MapEntry(key: name, value: answer) in _unusableTokenAnswers.entries) {
+    final outcome = await _outcome(() => _signIn(_Gateway()..answers['token'] = answer));
+    _expect(outcome == '502 token_response_invalid', 'a token answer that is $name: $outcome');
+  }
+}
+
+// The gateway rotates refresh tokens with no reuse leeway: a 200 answer has redeemed the one sent, whatever its body.
+Future<void> _aRefreshAnswerTheClientRefusesEndsTheSessionAndItsSpentTokenIsNotSentAgain() async {
+  for (final MapEntry(key: name, value: answer) in _unusableTokenAnswers.entries) {
+    final gateway = _Gateway(expiresIn: 30); // inside the one-minute margin, so always due
+    final session = await _signIn(gateway);
+    gateway.answers['refresh'] = answer;
+    final first = await _outcome(session.getAccessToken), second = await _outcome(session.getAccessToken);
+    final request = RequestInformation(httpMethod: HttpMethod.get, urlTemplate: '$_gateway/v1/servers');
+    final third = await _outcome(() => session.authenticateRequest(request));
+    _expect('$first, $second, $third, ${gateway.refreshes}' == '502 token_response_invalid, 401 authentication_required, 401 authentication_required, [refresh-1]',
+        'a refresh answer that is $name: $first, $second, $third, ${gateway.refreshes}');
+  }
+}
+
+Future<void> _aRefreshRefusedAsInvalidGrantEndsTheSessionAndAnyOtherRefusalKeepsIt() async {
+  final ended = _Gateway(expiresIn: 30);
+  final gone = await _signIn(ended);
+  ended.answers['refresh'] = () => _reply(400, {'error': 'invalid_grant', 'error_description': 'The refresh token is no longer valid.'});
+  final first = await _outcome(gone.getAccessToken), second = await _outcome(gone.getAccessToken);
+  _expect('$first, $second, ${ended.refreshes}' == '400 invalid_grant, 401 authentication_required, [refresh-1]', 'invalid_grant: $first, $second, ${ended.refreshes}');
+
+  final kept = <(int, Object, String)>[
+    (400, {'error': 'invalid_request'}, 'invalid_request'),
+    (400, {'error': 42}, 'request_failed'),
+    (401, {'error': 'invalid_grant'}, 'invalid_grant'),
+    (500, {'error': 'invalid_grant'}, 'invalid_grant'),
+    (503, <String, Object>{}, 'request_failed'),
+  ];
+  for (final (status, body, code) in kept) {
+    final gateway = _Gateway(expiresIn: 30);
+    final session = await _signIn(gateway);
+    gateway.answers['refresh'] = () => _reply(status, body);
+    final refused = await _outcome(session.getAccessToken);
+    gateway.answers.remove('refresh');
+    final next = await _outcome(session.getAccessToken);
+    _expect('$refused, $next, ${gateway.refreshes}' == '$status $code, returned access-2, [refresh-1, refresh-1]', 'a $status $code refresh keeps the session: $refused, $next, ${gateway.refreshes}');
+  }
+
+  final malformed = _Gateway(expiresIn: 30);
+  final session = await _signIn(malformed);
+  malformed.answers['refresh'] = () => _raw([0xff, 0xfe], 400);
+  final refused = await _outcome(session.getAccessToken);
+  _expect(refused == '400 request_failed', 'a refusal whose body is not UTF-8 keeps its status: $refused');
+}
+
+Future<void> _anUnusableConfigurationOrDiscoveryAnswerIsRefusedByNameBeforeThePasswordIsSent() async {
+  const config = '/v1/client-config/sy_pub_key', discovery = '/.well-known/openid-configuration';
+  final members = {'projectId': _project, 'oidcPublicClientId': 'client-1', 'oidcRedirectUris': [_redirect], 'oidcScopes': ['openid'], 'oidcDiscoveryEndpoint': '$_gateway$discovery'};
+  final unusable = <(String, http.Response Function())>[
+    (config, () => _text('not json')),
+    (config, () => _raw([0xff])),
+    (config, () => _text('null')),
+    (config, () => _text('[]')),
+    (config, () => _text(jsonEncode({...members, 'oidcRedirectUris': <String>[]}))),
+    (config, () => _text(jsonEncode({...members, 'oidcRedirectUris': _redirect}))),
+    (config, () => _text(jsonEncode({...members, 'oidcRedirectUris': [7]}))),
+    (config, () => _text(jsonEncode({...members, 'oidcRedirectUris': ['::not a uri::']}))),
+    (config, () => _text(jsonEncode({...members, 'oidcScopes': 'openid'}))),
+    (config, () => _text(jsonEncode({...members, 'oidcPublicClientId': 7}))),
+    (config, () => _text(jsonEncode({...members, 'oidcDiscoveryEndpoint': 7}))),
+    (config, () => _text(jsonEncode({...members, 'oidcDiscoveryEndpoint': '::not a url::'}))),
+    (discovery, () => _text('not json')),
+    (discovery, () => _raw([0xff])),
+    (discovery, () => _text('null')),
+    (discovery, () => _text(jsonEncode({'authorization_endpoint': 7, 'token_endpoint': '$_gateway/connect/token'}))),
+    (discovery, () => _text(jsonEncode({'authorization_endpoint': '$_gateway/connect/authorize', 'token_endpoint': '::not a url::'}))),
+  ];
+  for (final (index, (route, answer)) in unusable.indexed) {
+    final gateway = _Gateway()..answers[route] = answer;
+    final outcome = await _outcome(() => _signIn(gateway));
+    _expect(outcome == '502 oidc_discovery_invalid' && !gateway.paths.contains('/auth/login'), 'unusable answer $index of $route: $outcome, ${gateway.paths}');
+  }
 }
 
 void _expect(bool condition, String message) {

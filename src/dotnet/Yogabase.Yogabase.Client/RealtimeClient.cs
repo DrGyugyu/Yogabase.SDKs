@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
@@ -31,6 +33,20 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
 
     private const int MaximumRememberedEventIds = 4096;
 
+    // The automatic reconnect's waits; a reconnect the gateway refuses because the session ended
+    // stops at that refusal instead (SessionAwareRetryPolicy).
+    private static readonly TimeSpan[] ReconnectDelays =
+    {
+        TimeSpan.Zero,
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(10),
+        TimeSpan.FromSeconds(30),
+    };
+
+    // Set by the retry policy when it stopped a reconnect because the session ended; read and
+    // cleared by the Closed handler that follows. 1 = ended.
+    private int reconnectRefusedForSession;
+
     internal YogabaseRealtimeClient(
         YogabaseClientConfiguration configuration,
         Func<CancellationToken, Task<string?>> accessToken)
@@ -44,6 +60,8 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
     public event Func<YogabaseRealtimeEvent, Task>? MessageReceived;
 
     public event Func<YogabaseRealtimePresenceEvent, Task>? PresenceChanged;
+
+    public event Func<Exception?, Task>? Closed;
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
@@ -65,13 +83,7 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
                     {
                         httpOptions.AccessTokenProvider = () => accessToken(CancellationToken.None);
                     })
-                    .WithAutomaticReconnect(new[]
-                    {
-                        TimeSpan.Zero,
-                        TimeSpan.FromSeconds(2),
-                        TimeSpan.FromSeconds(10),
-                        TimeSpan.FromSeconds(30),
-                    })
+                    .WithAutomaticReconnect(new SessionAwareRetryPolicy(this))
                     .Build();
                 messageRegistration = connection.On<YogabaseRealtimeEvent>(
                     "message",
@@ -79,14 +91,7 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
                 presenceRegistration = connection.On<YogabaseRealtimePresenceEvent>(
                     "presence",
                     HandlePresenceAsync);
-                connection.Closed += _ =>
-                {
-                    lock (subscriptionGate)
-                    {
-                        activeSubscriptions.Clear();
-                    }
-                    return Task.CompletedTask;
-                };
+                connection.Closed += HandleClosedAsync;
                 connection.Reconnecting += _ =>
                 {
                     lock (subscriptionGate)
@@ -98,7 +103,14 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
                 connection.Reconnected += _ => RestoreSubscriptionsAsync();
             }
 
-            await connection.StartAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await connection.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsSessionEnded(exception))
+            {
+                throw SessionEndedError();
+            }
             await RestoreSubscriptionsAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -190,10 +202,18 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
         await ConnectAsync(cancellationToken).ConfigureAwait(false);
         var activeConnection = connection
             ?? throw new InvalidOperationException("The realtime connection was not created.");
-        var receipt = await activeConnection.InvokeAsync<YogabaseRealtimeLambdaInvocationReceipt>(
-            "InvokeLambda",
-            request,
-            cancellationToken).ConfigureAwait(false);
+        YogabaseRealtimeLambdaInvocationReceipt receipt;
+        try
+        {
+            receipt = await activeConnection.InvokeAsync<YogabaseRealtimeLambdaInvocationReceipt>(
+                "InvokeLambda",
+                request,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (HubException exception) when (IsSessionEndedRefusal(exception))
+        {
+            throw SessionEndedError();
+        }
         ValidateReceipt(receipt, request.CorrelationId);
         return receipt;
     }
@@ -411,6 +431,11 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
     /// </summary>
     private static Exception MapPresenceError(HubException exception)
     {
+        if (IsSessionEndedRefusal(exception))
+        {
+            return SessionEndedError();
+        }
+
         var message = exception.Message ?? string.Empty;
         foreach (var (code, _) in PresenceErrorStatuses)
         {
@@ -439,6 +464,130 @@ internal sealed class YogabaseRealtimeClient : IYogabaseRealtime, IAsyncDisposab
             }
         }
         throw new ArgumentOutOfRangeException(nameof(code), code, "Unknown presence code.");
+    }
+
+    /// <summary>
+    /// Raises <see cref="Closed"/>. The gateway closes an ended session's connection with SignalR's
+    /// close message carrying <c>invalid_token: The session of this connection has ended.</c> and no
+    /// reconnect allowed, which the SignalR client hands here as a <see cref="HubException"/>
+    /// ("The server closed the connection with the following error: invalid_token: ..."); that, and
+    /// a reconnect the retry policy stopped because the session ended, is reported as
+    /// <see cref="YogabaseRealtimeErrors.SessionEnded"/>.
+    /// </summary>
+    private async Task HandleClosedAsync(Exception? exception)
+    {
+        lock (subscriptionGate)
+        {
+            activeSubscriptions.Clear();
+        }
+
+        var refusedReconnect = Interlocked.Exchange(ref reconnectRefusedForSession, 0) == 1;
+        var reported = refusedReconnect || IsSessionEnded(exception)
+            ? SessionEndedError()
+            : exception;
+        var handlers = Closed;
+        if (handlers is null)
+        {
+            return;
+        }
+        foreach (Func<Exception?, Task> handler in handlers.GetInvocationList())
+        {
+            await handler(reported).ConfigureAwait(false);
+        }
+    }
+
+    private static YogabaseApiException SessionEndedError() =>
+        new(401, YogabaseRealtimeErrors.SessionEnded, "The realtime gateway refused this session's access token: the session has ended. Sign in again, then connect.");
+
+    /// <summary>
+    /// Whether a failed connect or reconnect says the session ended: the gateway answered the
+    /// negotiation (or the WebSocket upgrade) <c>401</c>, the realm's <c>invalid_token</c>, or the
+    /// session's refresh was refused as <c>invalid_grant</c>, which ended the stored session; or the
+    /// gateway closed the connection with the close error <c>invalid_token: ...</c>, which a retry
+    /// policy is never asked about (the close allows no reconnect) but which ends the reconnect at
+    /// once should one ever be allowed. A transport fault, a timeout, a close with any other error
+    /// or any other status is not, and is reconnected as before.
+    /// </summary>
+    private static bool IsSessionEnded(Exception? exception)
+    {
+        for (var depth = 0; exception is not null && depth < 8; depth++)
+        {
+            switch (exception)
+            {
+                case YogabaseApiException { StatusCode: 401, Code: YogabaseRealtimeErrors.SessionEnded }:
+                case YogabaseApiException { StatusCode: 400, Code: "invalid_grant" }:
+                case HubException hub when IsSessionEndedRefusal(hub):
+                    return true;
+                case HttpRequestException http when IsUnauthorized(http):
+                    return true;
+                case WebSocketException socket when (socket.Message ?? string.Empty).Contains("'401'", StringComparison.Ordinal):
+                    return true;
+                case AggregateException aggregate:
+                    foreach (var inner in aggregate.InnerExceptions)
+                    {
+                        if (IsSessionEnded(inner))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+            }
+            exception = exception.InnerException;
+        }
+        return false;
+    }
+
+    private static bool IsUnauthorized(HttpRequestException exception)
+    {
+#if NET5_0_OR_GREATER
+        if (exception.StatusCode is { } status)
+        {
+            return status == System.Net.HttpStatusCode.Unauthorized;
+        }
+#endif
+        // netstandard2.1 carries no status on the exception; EnsureSuccessStatusCode names it in the
+        // message ("Response status code does not indicate success: 401 (Unauthorized).").
+        return (exception.Message ?? string.Empty).Contains(": 401 (", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The gateway ends a connection whose session ended with SignalR's close message carrying the
+    /// error <c>invalid_token: The session of this connection has ended.</c>; the SignalR client
+    /// fails a call still pending on it, and raises its own Closed, with a <see cref="HubException"/>
+    /// whose message is "The server closed the connection with the following error: " and that
+    /// error. A gateway that refused the hub call itself with <c>invalid_token: ...</c> is read the
+    /// same way, the client prefixing that message as it does every hub error.
+    /// </summary>
+    private static bool IsSessionEndedRefusal(HubException exception)
+    {
+        var message = exception.Message ?? string.Empty;
+        const string Prefix = YogabaseRealtimeErrors.SessionEnded + ":";
+        return message.StartsWith(Prefix, StringComparison.Ordinal)
+            || message.Contains(": " + Prefix, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The automatic reconnect's schedule, which ends at a refusal that says the session ended:
+    /// that refusal would repeat on every attempt, so the connection closes and
+    /// <see cref="Closed"/> names it instead.
+    /// </summary>
+    private sealed class SessionAwareRetryPolicy : IRetryPolicy
+    {
+        private readonly YogabaseRealtimeClient owner;
+
+        internal SessionAwareRetryPolicy(YogabaseRealtimeClient owner) => this.owner = owner;
+
+        public TimeSpan? NextRetryDelay(RetryContext retryContext)
+        {
+            if (IsSessionEnded(retryContext.RetryReason))
+            {
+                Volatile.Write(ref owner.reconnectRefusedForSession, 1);
+                return null;
+            }
+            return retryContext.PreviousRetryCount < ReconnectDelays.Length
+                ? ReconnectDelays[retryContext.PreviousRetryCount]
+                : null;
+        }
     }
 
     private static void ValidateTopic(string topic)

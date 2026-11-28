@@ -11,17 +11,19 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface StopRequestBuilder extends BaseRequestBuilder<StopRequestBuilder> {
     /**
-     * Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available.
+     * Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available. Stopping an instance that has ended still releases the allocation the caller holds on it and answers the instance in its ended state, with an empty networkPorts and no address; an instance in state Terminated is answered so until 24 hours after it ended, and from then on as one that does not exist, with server_not_found.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {Promise<GameServer>}
      * @throws {Problem} error when the service returns a 401 status code
      * @throws {Problem} error when the service returns a 404 status code
      * @throws {Problem} error when the service returns a 409 status code
+     * @throws {Problem} error when the service returns a 429 status code
      * @throws {Problem} error when the service returns a 503 status code
+     * @throws {Problem} error when the service returns a 504 status code
      */
      post(requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<GameServer | undefined>;
     /**
-     * Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available.
+     * Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available. Stopping an instance that has ended still releases the allocation the caller holds on it and answers the instance in its ended state, with an empty networkPorts and no address; an instance in state Terminated is answered so until 24 hours after it ended, and from then on as one that does not exist, with server_not_found.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
      */
@@ -42,7 +44,9 @@ export const StopRequestBuilderRequestsMetadata: RequestsMetadata = {
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             404: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             503: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            504: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "send",
         responseBodyFactory:  createGameServerFromDiscriminatorValue,

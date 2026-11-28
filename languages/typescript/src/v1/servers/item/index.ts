@@ -17,16 +17,19 @@ export interface WithServerItemRequestBuilder extends BaseRequestBuilder<WithSer
      */
     get stop(): StopRequestBuilder;
     /**
-     * One instance of the caller's environment. A server id from another project is answered exactly as one that does not exist.
+     * One instance of the caller's environment, including one that has ended and is no longer listed: it answers in state Terminated, or, once the cluster agent's complete instance report proves its Pod gone, in the state last observed for it (Unknown once its lease lapsed), always with an empty networkPorts and no address. An instance in state Terminated is answered so until 24 hours after it ended, and from then on its id is answered exactly as one that does not exist. A server id from another project, and the id of anything that is not a game-server instance, is answered exactly as one that does not exist.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {Promise<GameServer>}
      * @throws {Problem} error when the service returns a 401 status code
      * @throws {Problem} error when the service returns a 404 status code
+     * @throws {Problem} error when the service returns a 409 status code
+     * @throws {Problem} error when the service returns a 429 status code
      * @throws {Problem} error when the service returns a 503 status code
+     * @throws {Problem} error when the service returns a 504 status code
      */
      get(requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<GameServer | undefined>;
     /**
-     * One instance of the caller's environment. A server id from another project is answered exactly as one that does not exist.
+     * One instance of the caller's environment, including one that has ended and is no longer listed: it answers in state Terminated, or, once the cluster agent's complete instance report proves its Pod gone, in the state last observed for it (Unknown once its lease lapsed), always with an empty networkPorts and no address. An instance in state Terminated is answered so until 24 hours after it ended, and from then on its id is answered exactly as one that does not exist. A server id from another project, and the id of anything that is not a game-server instance, is answered exactly as one that does not exist.
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
      */
@@ -54,7 +57,10 @@ export const WithServerItemRequestBuilderRequestsMetadata: RequestsMetadata = {
         errorMappings: {
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             404: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             503: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            504: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "send",
         responseBodyFactory:  createGameServerFromDiscriminatorValue,

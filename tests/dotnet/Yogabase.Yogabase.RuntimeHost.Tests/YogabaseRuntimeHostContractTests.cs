@@ -22,6 +22,7 @@ public sealed class YogabaseRuntimeHostContractTests
     private const string SolutionFileName = "Yogabase.SDKs.slnx";
     private const string ContractFileName = "yogabase-runtime-host-self-v1.openapi.json";
     private const string PendingCode = "RUNTIME_HOST_INSTANCE_PENDING";
+    private const string UnavailableCode = "RUNTIME_HOST_UNAVAILABLE";
 
     private static readonly string[] RelayVerbs = ["heartbeat", "ready", "reserve", "shutdown", "assignments"];
 
@@ -250,12 +251,24 @@ public sealed class YogabaseRuntimeHostContractTests
     }
 
     [Fact]
-    public void OnlyTheInstancePendingCodeIsRetryableAmongTheDocumentsCodedRefusals()
+    public void ThePendingAndUnavailableCodesAreTheRetryableOnesAmongTheDocumentsCodedRefusals()
     {
+        // Since 2026-11-26 the document names two retryable codes: the pending refusal, and the
+        // gate extension's code, which an open-gate build answers to a call it could not complete.
+        var gateCode = Relay.GetProperty("gate").GetProperty("code").GetString()!;
+        Assert.Equal(UnavailableCode, gateCode);
+        Assert.Contains("The code is retryable", Relay.GetProperty("gate").GetProperty("statement").GetString(), StringComparison.Ordinal);
+        Assert.Contains(
+            $"{PendingCode} and {UnavailableCode} are the retryable codes",
+            Relay.GetProperty("refusals").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains(
+            $"{PendingCode} and {UnavailableCode} are the retryable members",
+            Schemas.GetProperty("RelayRefusalCode").GetProperty("description").GetString(),
+            StringComparison.Ordinal);
+
         var statuses = DocumentRefusalStatuses();
         Assert.Equal(DocumentRefusalCodes(), statuses.Keys.ToHashSet(StringComparer.Ordinal));
-        Assert.Contains(PendingCode, Relay.GetProperty("refusals").GetString(), StringComparison.Ordinal);
-
         foreach (var (code, status) in statuses)
         {
             var exception = new YogabaseRuntimeHostException(
@@ -263,7 +276,7 @@ public sealed class YogabaseRuntimeHostContractTests
                 code,
                 $"{{\"code\":\"{code}\",\"detail\":\"x\"}}");
 
-            Assert.Equal(code == PendingCode, exception.IsRetryable);
+            Assert.Equal(code is PendingCode or UnavailableCode, exception.IsRetryable);
         }
     }
 
@@ -284,7 +297,9 @@ public sealed class YogabaseRuntimeHostContractTests
     public static TheoryData<string, string, int> TerminalRefusalsOfTheWaitedOutCalls()
     {
         // The two calls that wait out RUNTIME_HOST_INSTANCE_PENDING. Every other code the document
-        // lists for them, and the relay's own, is terminal for the call that produced it.
+        // lists for them, and the relay's own, is terminal for the call that produced it. The gate
+        // extension's RUNTIME_HOST_UNAVAILABLE, listed under no route, is retryable since 2026-11-26
+        // and is not among them (YogabaseRuntimeHostClientTests holds it thrown at once, marked so).
         var data = new TheoryData<string, string, int>();
         foreach (var verb in new[] { "heartbeat", "ready" })
         {
@@ -300,8 +315,6 @@ public sealed class YogabaseRuntimeHostContractTests
             }
         }
 
-        var gate = Relay.GetProperty("gate");
-        data.Add("ready", gate.GetProperty("code").GetString()!, gate.GetProperty("status").GetInt32());
         return data;
     }
 
@@ -437,11 +450,11 @@ public sealed class YogabaseRuntimeHostContractTests
     }
 
     [Fact]
-    public async Task TheClosedGateAnswerIsReportedByTheWatchRatherThanEndingIt()
+    public async Task TheUnavailableAnswerIsPolledAgainSilentlyByTheWatch()
     {
-        // RUNTIME_HOST_UNAVAILABLE is not listed for the assignments route (this build's gate is
-        // open and the document says it never answers), so the watch does not end on it: it reports
-        // it once and keeps polling.
+        // RUNTIME_HOST_UNAVAILABLE is not listed per route: any operation can answer it, an
+        // open-gate build to a call it could not complete. It is retryable, so the watch neither
+        // ends on it nor reports it; it polls again with the same token.
         var gate = Relay.GetProperty("gate");
         var code = gate.GetProperty("code").GetString()!;
         var status = gate.GetProperty("status").GetInt32();
@@ -470,9 +483,7 @@ public sealed class YogabaseRuntimeHostContractTests
 
         Assert.Equal(1, events);
         Assert.Equal(3, Volatile.Read(ref callCount));
-        var refusal = Assert.IsType<YogabaseRuntimeHostException>(Assert.Single(reported));
-        Assert.Equal(code, refusal.Code);
-        Assert.Equal((HttpStatusCode)status, refusal.StatusCode);
+        Assert.Empty(reported);
     }
 
     // ----------------------------------------------------------------------------------------

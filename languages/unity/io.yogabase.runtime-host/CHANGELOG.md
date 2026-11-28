@@ -4,6 +4,13 @@ All notable changes to this package are documented in this file.
 
 ## [0.3.1-preview.1]
 
+- `RUNTIME_HOST_UNAVAILABLE` is retryable (`IsRetryable` true), following the self-scoped relay
+  contract of 2026-11-26 (SHA-256 `2dddade3…`): an open-gate build answers it to a call of any
+  operation it could not complete ("repeat it"), with no `retryAfterSeconds`, and a closed-gate build
+  to every call. It was terminal here. It is still thrown at once, not waited out like
+  `RUNTIME_HOST_INSTANCE_PENDING`, and `WatchAssignmentsAsync` now polls again on it silently instead
+  of reporting it to `onFailure`.
+
 - A default client cancelled before the relay could answer: `RequestTimeout` was 10 seconds and the
   relay holds a call for up to 30 (`answerTimeoutSeconds` in
   `contracts/yogabase-runtime-host-self-v1.openapi.json`) before it answers `504`, so the `504` was

@@ -13,7 +13,9 @@ Yogabase REST gateway and a bearer-token authentication provider of your own.
 The generated REST surface includes bootstrap, signup and interactive auth endpoints, Storage,
 stateless Function invocation, Actor Lambda invocation, Workflow start/cancel, Jobs, Schedules, the
 Data API and game servers. The contract returns a separate realtime origin, but this package does
-not include a JVM SignalR wrapper.
+not include a JVM SignalR wrapper; an application that connects there with its own client treats a
+reconnect answered `401 invalid_token`, or a close whose error begins `invalid_token:` (the gateway's close of an ended session's connection, which allows no reconnect), as the session having ended (sign in again), not as a dropped
+connection to retry.
 
 The serialization modules are direct compile dependencies because the generated client registers
 their factories; the Kiota bundle marks those transitive modules as runtime scope.
@@ -33,7 +35,7 @@ directory, which `YogabaseSchedulesClientTest` needs in order to find the contra
 mvn -B -q test-compile
 mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.outputFile=target/cp.txt
 for c in YogabaseStorageLogicalKeyTest YogabaseGeneratedSurfaceTest YogabaseDeliveryClientTest \
-         YogabaseJobsClientTest YogabaseSchedulesClientTest YogabaseSignInTest; do
+         YogabaseJobsClientTest YogabaseSchedulesClientTest YogabaseSignInTest YogabaseSignInUserAndSignOutTest; do
   java -cp "target/classes:target/test-classes:$(cat target/cp.txt)" io.yogabase.client.$c || break
 done
 ```
@@ -42,7 +44,13 @@ Each prints a `PASS` line (with its check count where it counts) or exits with a
 naming the failed check. On 2026-10-20, on Linux with JDK 21.0.12.1 and Maven 3.9.11 (see
 [`docs/CLOUD_ENVIRONMENT.md`](../../docs/CLOUD_ENVIRONMENT.md)), `mvn test-compile` and `mvn package`
 were clean and all six passed: storage key, generated surface (26 checks), Delivery, Jobs (336),
-Schedules (1988) and sign-in (120).
+Schedules (1988) and sign-in (120). On 2026-11-25, on macOS arm64 with JDK 21.0.10, the sources and
+the check programs were compiled with `javac --release 17` against the same Kiota 1.9.3 jars (that machine
+has no Maven, so the two `mvn` commands above did not run) and all six passed, sign-in now with 160 checks:
+the package is frozen, and only `YogabaseSession`, `YogabaseSignIn` and their check program changed.
+On 2026-11-26, the same way, after `YogabaseSignIn` and `YogabaseSession` gained the user id, sign-out at
+the gateway and the recovery code, all seven passed: the six (sign-in still 160) and
+`YogabaseSignInUserAndSignOutTest` (76 checks). The generated tree was not regenerated.
 
 ## Signing in
 
@@ -65,8 +73,11 @@ The user must already exist and, unless the installation turned confirmation off
 the address. A refusal is a `YogabaseAuthException` (a `YogabaseGatewayException`) with the
 gateway's `status()` and `code()`: `invalid_credentials` (401: a wrong password and an unknown,
 unconfirmed or locked account alike), `mfa_enrollment_required` (403), `authentication_rate_limited`
-(429), and `mfa_required` (202) for an account with MFA: call again with
-`new YogabaseSignIn.Options().mfaCode("123456")`. The client names a few itself for an answer that is
+(429), `credentials_required` (400: no address or password), and `mfa_required` (202) for an account
+with MFA: call again with `new YogabaseSignIn.Options().mfaCode("123456")`, or, for a user who lost the
+authenticator, with one unused recovery code, `new YogabaseSignIn.Options().recoveryCode(code)`
+(`400 recovery_code_invalid`, `401 mfa_challenge_missing`; an account without MFA signs in without
+spending it). The client names a few itself for an answer that is
 not this call's: `oidc_discovery_invalid` (a discovery document whose endpoints are not on the
 gateway's origin, which ends the call before the password is sent), `authorization_response_invalid`
 and `authorization_redirect_mismatch` (a redirect with another state or address), and
@@ -75,6 +86,47 @@ and `authorization_redirect_mismatch` (a redirect with another state or address)
 The session sends its bearer to the gateway origin the user signed in at and to no other, and
 refreshes the access token with the rotating refresh token within a minute of its expiry, once for
 concurrent callers. It keeps the tokens in memory only.
+
+The session names the user (since 2026-11-26): `session.userId()` is the `sub` of the identity token
+the token endpoint returns (the gateway encrypts its access tokens for itself), held to this client as
+the .NET client's `Subject` is: a compact JWS under an asymmetric algorithm, `iss` equal to the
+discovery document's `issuer` exactly, this client in `aud` and as `azp` when present (required with
+several audiences), a trimmed `sub` of at most 256 characters, and an `at_hash`, when present, of the
+access token beside it. The signature and the times are not checked, so it is for display and
+correlation, never authorization. A failing token is `502 id_token_invalid` and nothing is kept;
+without one `userId()` is null. A refresh keeps it, and one whose identity token names another user
+ends the session.
+
+`session.signOut()` ends the session at the gateway: it posts `/auth/logout` with the access token as
+a bearer, which revokes the session's refresh token (the user's other devices stay signed in), then
+drops the tokens. An access token within a minute of its expiry is not sent; the refresh token is
+revoked at the discovery document's `revocation_endpoint` (RFC 7009) instead. A refusal throws and
+keeps the tokens. A gateway from before 2026-11-25 advertises no revocation endpoint and revokes
+nothing. Completing a password reset, enrolling an authenticator and an administrator's MFA reset also
+end every refresh token the user holds: the next refresh is `400 invalid_grant`, which ends the
+session as below. Enrolling an authenticator (through the generated `/auth/mfa/setup` and
+`/auth/mfa/confirm` builders) ends every other session of the account at once (2026-11-26): their
+access tokens are refused with `401` from then on, not at their expiry; this session renews nothing
+after it, so sign in again, and a `409 mfa_concurrent_update` from the confirmation means a session
+could not be ended and MFA stays off. A completed password reset, an administrator's MFA reset,
+disable or delete of the account (2026-11-26) also end every session it held: the application
+gateway refuses the access token in hand with `401` from then on (the realtime gateway refuses it
+too, with `401 invalid_token`, and closes an open connection of that session at its next hub call,
+and otherwise within 30 seconds, by a SignalR close whose error is `invalid_token: The session of this connection has ended.` and which allows no reconnect), and the next refresh is `400 invalid_grant`. An enable after a disable restores no session;
+after a delete the password signs in no one, and signing up again with the same address makes a new
+user. A `409` from the password-reset completion means a session could not be ended and nothing was
+changed; send it again. A session's access token is accepted only by the gateway of the environment that
+issued it. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401`
+after that upgrade, and a refresh issues a bound one: the session has no call that forces a refresh, so
+sign in again, or let `accessToken()` refresh it on its own within a minute of its expiry.
+
+A refresh can end the session. The gateway rotates refresh tokens, so once it answers a refresh with a
+200 it has redeemed the one sent. An answer the client then refuses (`502 token_response_invalid`: not
+a JSON object, no bearer access token, a lifetime that is not a whole number of seconds from 1 to
+86400, a token that is not printable ASCII) drops the tokens instead of keeping a spent refresh token,
+and so does a refresh the gateway refuses as `400 invalid_grant`. After either, `accessToken()` throws
+`401 authentication_required` and `canRefresh()` is false until the user signs in again. Any other
+refusal, and a refresh that is never answered, keeps the tokens.
 
 ### Signing in with a provider
 

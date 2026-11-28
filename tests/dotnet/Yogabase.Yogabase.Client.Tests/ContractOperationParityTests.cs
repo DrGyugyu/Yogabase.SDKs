@@ -733,7 +733,7 @@ public sealed class ContractLimitsAndCodesTests
         Assert.Equal(YogabaseSchedulesLimits.MaximumIdempotencyKeyLength, limits.GetProperty("maximumIdempotencyKeyLength").GetInt32());
         Assert.Equal(YogabaseSchedulesLimits.MaximumManualDeadlineSeconds, limits.GetProperty("maximumManualDeadlineSeconds").GetInt32());
         Assert.Equal(YogabaseSchedulesLimits.MaximumPayloadBytes, limits.GetProperty("maximumPayloadBytes").GetInt32());
-        Assert.Equal(8_394_167, limits.GetProperty("maximumRequestBodyBytes").GetInt32());
+        Assert.Equal(8_394_166, limits.GetProperty("maximumRequestBodyBytes").GetInt32());
 
         var refusal = schedules.GetProperty("refusal");
         Assert.Equal(413, refusal.GetProperty("status").GetInt32());

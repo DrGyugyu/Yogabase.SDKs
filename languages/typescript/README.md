@@ -9,7 +9,8 @@ The generated REST surface includes bootstrap, signup and interactive auth endpo
 Storage, stateless Function invocation, Actor Lambda invocation, Workflow start/cancel, and the durable Jobs
 and schedule routes (which authored clients below sit beside). The
 contract returns a separate realtime origin, but this package does not yet include or qualify a
-TypeScript SignalR wrapper. The package is not yet on a package registry; build it from source as below.
+TypeScript SignalR wrapper. An application that connects there with its own SignalR client treats a reconnect
+answered `401 invalid_token`, or a close whose error begins `invalid_token:` (the gateway's close of an ended session's connection, which allows no reconnect), as the session having ended (sign in again), not as a dropped connection to retry. The package is not yet on a package registry; build it from source as below.
 TypeScript generation and its Kiota runtime are preview dependencies.
 
 ## Getting started
@@ -57,31 +58,88 @@ console.log(result?.outcome);                          // 4: Completed
 `signInWithPassword` needs no browser: it logs in for the identity cookie, then runs the OIDC authorization-code
 flow with PKCE using that cookie, with the first redirect URI the bootstrap registers, and never follows the
 redirect. The tokens stay in memory (they are gone when the process ends) and `session.accessToken()` refreshes
-them a minute before they expire; a refresh token that no longer works is an `invalid_grant`. Besides
-authenticating the generated client, `session.accessToken` is the `accessToken` of the Jobs and Schedules
-clients below.
+them a minute before they expire. Besides authenticating the generated client, `session.accessToken` is the
+`accessToken` of the Jobs and Schedules clients below.
+
+A refresh can end the session. The gateway rotates refresh tokens, so once it answers a refresh with a 2xx it has
+redeemed the one sent; an answer the client then refuses (`502 token_response_invalid`: not JSON, no bearer
+access token, a lifetime outside one second to a day, a token that is not printable ASCII) drops the tokens
+instead of keeping a spent refresh token, and so does a refresh the gateway refuses as `400 invalid_grant` (the
+refresh token is invalid, expired, revoked or already redeemed). After either, `accessToken()` throws
+`401 authentication_required` until the user signs in again. Any other refusal, and a refresh the gateway never
+answers, keeps the tokens, and a refused sign-in leaves the tokens the session already holds alone.
+
+- **The session names the user.** `session.userId` is the `sub` of the identity token the token endpoint returns
+  for the `openid` scope (the gateway encrypts its access tokens for itself, so there is no user id to read from
+  one). The identity token is held to this client as the .NET client's `Subject` holds it: a compact JWS under an
+  asymmetric algorithm, `iss` equal to the discovery document's `issuer` exactly, this client in `aud` and as
+  `azp` when present (required with several audiences), a trimmed `sub` of at most 256 characters, and, when it
+  carries one, an `at_hash` of the access token beside it. Its signature is not verified and its times are not
+  compared with this machine's clock, so `userId` is for display and correlation, never for authorization. A token
+  that fails is `502 id_token_invalid` and nothing is kept; a sign-in answered without one leaves `userId`
+  undefined. A refresh keeps it, and a refresh whose identity token names another user is refused and ends the
+  session.
+- **Signing out ends the session at the gateway.** `await session.signOut()` sends the access token as a bearer to
+  `/auth/logout`, which revokes the session's refresh token (the user's other devices stay signed in), then drops
+  the tokens. An access token within a minute of its expiry is not sent; the refresh token is revoked at the
+  discovery document's `revocation_endpoint` (`/connect/revoke`, RFC 7009) instead, and nothing is refreshed to
+  sign out. A refusal of either step is a `YogabaseAuthError` and keeps the tokens, so it can be repeated. A gateway
+  from before 2026-11-25 advertises no revocation endpoint and revokes nothing on logout: its refresh token goes on
+  working until it lapses, though this session no longer holds it.
+- **Other things end a session.** Completing a password reset, enrolling an authenticator (on any device) and an
+  administrator's MFA reset each end every refresh token the user holds: the next refresh is `400 invalid_grant`,
+  which ends the session as above; sign in again. Enrolling an authenticator (`/auth/mfa/setup` and
+  `/auth/mfa/confirm`, through the generated builders) ends every other session of the account at once
+  (2026-11-26): their access tokens are refused with `401` from then on, not at their expiry. This session renews
+  nothing after an enrolment, so sign in again here too; a `409 mfa_concurrent_update` from the confirmation means
+  a session could not be ended and MFA stays off. A completed password reset, an administrator's MFA reset,
+  disable or delete of the account (2026-11-26) also end every session it held: the application gateway refuses
+  the access token in hand with `401` from then on (the realtime gateway refuses it too, with `401 invalid_token`,
+  and closes an open connection of that session at its next hub call, and otherwise within 30 seconds, by a SignalR close whose error is `invalid_token: The session of this connection has ended.` and which allows no reconnect), and the
+  next refresh is `400 invalid_grant`. An enable after a disable restores no session, and
+  after a delete the password signs in no one: signing up again with the same address makes a new user with a new
+  `userId`, and the old one's Data API rows and Storage objects stay under the old one. A `409` from the
+  password-reset completion means a session could not be ended at that moment and nothing was changed; send it
+  again with the same token.
+- **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
+  issued it, and a sibling environment's gateway refuses it (`401`). The session sends its token to its own
+  `gatewayHost` only. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401`
+  after that upgrade, and a refresh issues a bound one: this session has no call that forces a refresh, so sign in
+  again, or let `accessToken()` refresh it on its own within a minute of its expiry.
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`yogabase.auth.signup.post({ email, password })`) and must follow the link in the confirmation
-  e-mail (`yogabase.auth.email.confirm`) before signing in. A project's gateway runs with open sign-up and nothing in
+  e-mail (`yogabase.auth.email.confirm`) before signing in. The link lasts 30 minutes and only sign-up sends one; a
+  user whose link lapsed confirms the address by completing a password reset instead
+  (`yogabase.auth.password.reset.request`, then `yogabase.auth.password.reset.complete` with the token of the
+  reset link, which also lasts 30 minutes and reaches the same mailbox). A project's gateway runs with open sign-up and nothing in
   the product creates an invitation, so `invitationToken` is not needed: only an invite-only mode that no
   installation setting selects reads it (`403 invitation_required`). On an installation with no e-mail transport
   configured, sign-up is a `503 authentication_email_unavailable`; a self-hosted installation can instead set
   `yogabase.authenticationEmail.confirmation: disabled`, and accounts are then created already confirmed. An
   address that already has an account is a `409 account_exists`, and account data the gateway rejects a
-  `400 account_invalid`.
+  `400 account_invalid`. Sign-up shares the credential routes' attempt budget (five a minute per caller address):
+  past it, it is a `429 authentication_rate_limited` that created and mailed nothing. A reset request without an
+  address is `400 credentials_required`, and one on an installation with no e-mail transport
+  `503 authentication_email_unavailable`.
 - **A refusal is a `YogabaseAuthError`** with the gateway's `status` and `code` (and `correlationId`):
   `401 invalid_credentials` is a wrong password, an unknown account, an unconfirmed e-mail and a locked account
   alike, never told apart; `403 mfa_enrollment_required` (the project requires MFA and the account has none),
   `429 authentication_rate_limited` and `401 interactive_login_required` (the identity cookie did not come back).
   An account with MFA throws `202 mfa_required`; call again with the authenticator code,
-  `signInWithPassword(email, password, code)`. An authorize answer that is not this call's (another state or
+  `signInWithPassword(email, password, code)`, or, for a user who lost the authenticator, with one unused recovery
+  code, `signInWithRecoveryCode(email, password, recoveryCode)` (`400 recovery_code_invalid` for a used or wrong
+  one, `401 mfa_challenge_missing`, `429 authentication_rate_limited`; an account without MFA signs in without
+  spending it). A login without an address or a password is `400 credentials_required`. An authorize answer that is not this call's (another state or
   redirect URI, no code, or an `error`) is `authorization_response_invalid`, `authorization_redirect_mismatch` or
-  the `error` itself, and no token is requested after it.
+  the `error` itself, and no token is requested after it. A client configuration, discovery document or token
+  answer that is not what its route promises (not JSON, not an object, a member missing or of the wrong type, an
+  address that is not a URL) is a `502` `YogabaseAuthError` too (`oidc_discovery_invalid`,
+  `token_response_invalid`), never a `SyntaxError` or `TypeError`.
 - **A live check.** `tests/liveSmoke.test.mjs` signs in, invokes a function and puts and gets an object. It is
   skipped unless `YOGABASE_SMOKE_GATEWAY`, `YOGABASE_SMOKE_PUBLISHABLE_KEY`, `YOGABASE_SMOKE_EMAIL`,
   `YOGABASE_SMOKE_PASSWORD` (an existing, confirmed user without MFA), `YOGABASE_SMOKE_FUNCTION_ID` and
-  `YOGABASE_SMOKE_FUNCTION_VERSION` are set. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Node trusted that address's certificate through `NODE_EXTRA_CA_CERTS`.
+  `YOGABASE_SMOKE_FUNCTION_VERSION` are set. It passed on 2026-10-10 against a local installation: the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function. On 2026-10-12 it passed again through the public gateway name of a standing installation, with a fresh throwaway user. Node trusted that address's certificate through `NODE_EXTRA_CA_CERTS`. Its command, from this folder: `npm run build && node --test tests/liveSmoke.test.mjs` (`npm test` runs it too, with the rest).
 
 ## Signing in with a provider
 
@@ -139,14 +197,42 @@ Two other surfaces were added when the Data API was withdrawn:
   and `POST /v1/servers/{serverId}/stop` on the application gateway, authenticated with the
   signed-in player's access token. They are part of the mirrored application contract, so this
   client carries them as generated code: `yogabase.v1.servers` (`start.post(body)`, `get()`, `byServerId(id).get()`, `byServerId(id).stop.post()`). The list answers a bare array; a `GameServer` is
-  `serverId`, `state` and `networkPorts[{name, internalPort, externalPort, protocol, host}]`; a
+  `serverId`, `state`, `networkPorts[{name, internalPort, externalPort, protocol, host}]` and, since the
+  regeneration of 2026-11-01, an optional `address` (the same host; omitted when no member has observed one); a
   refusal is an RFC 7807 problem whose `code` is one of `server_request_invalid`,
   `server_authentication_required`, `server_none_available`, `server_contended`,
   `server_not_found`, `server_address_not_observed`, `server_stop_not_available` or
-  `server_unavailable`. An instance listed with empty `networkPorts` has no observed address yet;
-  do not connect to it. The start request names the hosted service by its canonical id
-  (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`) and may carry at most 32 `customData` entries, 64-byte
-  keys, 1024-byte values, 4 KiB as canonical JSON.
+  `server_unavailable` or `server_idempotency_conflict`. `server_unavailable` may be retried, and since the
+  regeneration of 2026-11-26 the generated client decodes it as a problem on all four calls: `429` when the
+  gateway already holds 256 waiting calls and shed this one unrelayed, `504` when the Control Plane does not
+  answer within 20 seconds (a start may still have been carried out; the gateway gives an unkeyed one back), and
+  `503` when the relay itself refused the call. `409 server_none_available` or `server_unavailable` on any call
+  means the Control Plane could not resolve the gateway to one environment, which a retry does not change. An
+  instance listed with empty `networkPorts` has no observed address yet, or has ended; do not connect to it. The
+  start request names the hosted service by its canonical id (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`) and may carry
+  at most 32 `customData` entries, 64-byte keys, 1024-byte values, 4 KiB as canonical JSON, and an optional
+  `idempotencyKey` (1 to 256 characters, no surrounding white space, no control character): the same start
+  retried under it, after a `504` too, gets the server the first one allocated; a different start under it, or
+  one after that server was released, is `409 server_idempotency_conflict` and allocates nothing. A key is
+  remembered until 24 hours after its server ended, and a gateway from before 2026-11-26 refuses a start that
+  carries one as `400 server_request_invalid`.
+
+  The list is bounded to the first 200 instances by server id and to 65536 bytes of JSON, and lists only the
+  instances the environment still has. A list cut at either bound says so in its response header
+  `X-Yogabase-List-Truncated: true`; the generated method returns the body only, so read the header through
+  Kiota's headers-inspection option:
+
+  ```ts
+  import { HeadersInspectionOptions } from "@microsoft/kiota-http-fetchlibrary";   // installed with kiota-bundle
+
+  const inspect = new HeadersInspectionOptions({ inspectResponseHeaders: true });
+  const servers = await yogabase.v1.servers.get({ options: [inspect] });
+  const truncated = inspect.getResponseHeaders().get("x-yogabase-list-truncated")?.has("true") === true;
+  ```
+
+  `byServerId(id).get()` still answers an instance the list had no room for, and one that has ended
+  (`Terminated` until 24 hours after it ended, then `server_not_found`), always with empty `networkPorts` and no
+  `address`.
 - **Builds** — `POST`/`GET` `/api/v1/projects/{p}/environments/{e}/builds[/{buildId}[/recheck]]`
   on the Control Plane, authenticated with a project-scoped `ybt_` developer token. This is a
   developer-tool surface (the Unity Editor, a CLI, CI), not a shipped-client surface. It is
@@ -169,6 +255,15 @@ const item = storageObjectForLogicalKey(
 ```
 
 This adapter is authored Yogabase code and is clearly separate from Kiota-generated files.
+
+Objects belong to the project: every signed-in user reads any key outside `users/`, and a key is create-only (a
+later write of other bytes is `409 object_conflict`). The one private place is `users/{sub}/`, which only that
+signed-in user reads and writes; `userStorageKey(session.userId!, "saves/slot-1.json")` builds such a key from the
+session's own user id, exactly as the token states it (never change its case). Any other key whose first segment is
+`users` is `403 key_outside_user_prefix`, and `users` in another case or a Unicode compatibility form (`Users`,
+fullwidth letters) `403 key_user_prefix_ambiguous`; the gateway decides both on the literal key, and the helper adds
+no isolation of its own. An upload over the project's largest object is `413 object_too_large`, with the limit in
+the problem's `limitBytes`, before its body is read.
 
 For `PUT`, pass both required contract headers through the Kiota request configuration:
 `X-Yogabase-Content-Sha256: sha256:<64 lowercase hex>` and a bounded `Idempotency-Key`. Kiota
@@ -314,7 +409,7 @@ await schedules.delete("nightly", schedule.eTag);   // If-Match (204)
   is still queued (failure code `schedule_occurrence_replaced`) and starts the new one, but skips it while one
   is running, because nothing can interrupt a Lambda that is executing. A skipped occurrence is consumed, not
   deferred. A manual run is not an occurrence, so the policy neither holds it back nor is held back by it, and
-  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `ac21f55c…`) describes this; a build of
+  a one-shot has no earlier occurrence. The mirrored client contract (SHA-256 `7c783196…`) describes this; a build of
   the product from before it starts every occurrence whichever policy is chosen and accepts any id but one with
   a `/` (a 400).
 
@@ -362,7 +457,7 @@ by the client. As the SSE grammar says, exactly one space after a field's colon 
 further leading whitespace stays in the value, so an id round-trips unchanged; until 2026-09-22 this
 client trimmed every leading space, as the Python client did before 2026-09-17.
 
-`npm ci && npm test` passed 13 tests on 2026-09-22 (Node 25.9.0, npm 11.12.1). On 2026-10-03 `npm test` passed 88 tests (the 13 of the first run and the cases added since for delivery, Jobs, schedules, the generated surface and the schedule id rule held to the contract's pattern) on the same Node and npm, over a `node_modules` tree copied from that locked install rather than a fresh `npm ci`. On 2026-10-07, after a fresh `npm ci`, `npm test` ran 98 tests: 97 passed and the live smoke test was skipped (the 88, nine for the password sign-in, and the smoke test). On 2026-10-08, after a fresh `npm ci`, `npm test` ran 104 tests: 103 passed and the live smoke test was skipped (the 98 and six for external sign-in). On 2026-10-20, on Linux x86-64 with Node 25.9.0 from the release archive (SHA-256 checked against its `SHASUMS256.txt`; see [`docs/CLOUD_ENVIRONMENT.md`](../../docs/CLOUD_ENVIRONMENT.md)), a fresh `npm ci` and `npm test` gave the same 104: 103 passed and the live smoke test was skipped. The package's code had not changed, and regenerating its tree with the pinned Kiota changed nothing.
+`npm ci && npm test` passed 13 tests on 2026-09-22 (Node 25.9.0, npm 11.12.1). On 2026-10-03 `npm test` passed 88 tests (the 13 of the first run and the cases added since for delivery, Jobs, schedules, the generated surface and the schedule id rule held to the contract's pattern) on the same Node and npm, over a `node_modules` tree copied from that locked install rather than a fresh `npm ci`. On 2026-10-07, after a fresh `npm ci`, `npm test` ran 98 tests: 97 passed and the live smoke test was skipped (the 88, nine for the password sign-in, and the smoke test). On 2026-10-08, after a fresh `npm ci`, `npm test` ran 104 tests: 103 passed and the live smoke test was skipped (the 98 and six for external sign-in). On 2026-10-20, on Linux x86-64 with Node 25.9.0 from the release archive (SHA-256 checked against its `SHASUMS256.txt`; see [`docs/CLOUD_ENVIRONMENT.md`](../../docs/CLOUD_ENVIRONMENT.md)), a fresh `npm ci` and `npm test` gave the same 104: 103 passed and the live smoke test was skipped. The package's code had not changed, and regenerating its tree with the pinned Kiota changed nothing. On 2026-11-25, on macOS arm64 with Node 25.9.0 and npm 11.12.1, a fresh `npm ci` and `npm test` ran 109 tests: 108 passed and the live smoke test was skipped (the 104 and five for what a refused refresh and an unusable answer do to the session); regenerating the tree with the pinned Kiota again changed nothing. On 2026-11-26, after the regeneration from the contract of that day and the session's user id, sign-out and recovery-code sign-in, `npm test` ran 122 tests on Node 25.9.0 and npm 11.12.1 (macOS arm64), over the `node_modules` already installed from the lock (`npm ls --all` clean; no fresh `npm ci`): 121 passed and the live smoke test was skipped.
 
 ## Licence
 

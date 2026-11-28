@@ -11,14 +11,15 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface CompleteRequestBuilder extends BaseRequestBuilder<CompleteRequestBuilder> {
     /**
-     * Consumes the exact user id and one-time token delivered in the authentication-email action.
+     * Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing. A completed reset also signs the account out everywhere: every session it held before is ended, so its refresh tokens and access tokens are refused. 409 means a session could not be ended at that moment and nothing was changed; retry the reset.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @throws {Problem} error when the service returns a 400 status code
+     * @throws {Problem} error when the service returns a 409 status code
      */
      post(body: PasswordResetCompletionRequest, requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<void>;
     /**
-     * Consumes the exact user id and one-time token delivered in the authentication-email action.
+     * Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing. A completed reset also signs the account out everywhere: every session it held before is ended, so its refresh tokens and access tokens are refused. 409 means a session could not be ended at that moment and nothing was changed; retry the reset.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
@@ -38,6 +39,7 @@ export const CompleteRequestBuilderRequestsMetadata: RequestsMetadata = {
         responseBodyContentType: "application/problem+json",
         errorMappings: {
             400: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "sendNoResponseContent",
         requestBodyContentType: "application/json",

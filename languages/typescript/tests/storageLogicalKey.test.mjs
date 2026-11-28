@@ -50,3 +50,17 @@ test("the adapter overrides the generated item builder with a raw URL", () => {
         ["withUrl", "https://apps.example.test/v1/storage/objects/avatars/user%201/photo.png"],
     ]);
 });
+
+test("a user's own key is users/{userId}/ and the rest, with the id's case kept", async () => {
+    const { userStorageKey } = await import("../dist/index.js");
+    const user = "0b6f3c1e-7a42-4d4e-9f1a-2c3b4d5e6f70";
+    assert.equal(userStorageKey(user, "saves/slot 1.json"), `users/${user}/saves/slot 1.json`);
+    assert.equal(userStorageKey("0B6F3C1E", "a"), "users/0B6F3C1E/a");
+    assert.equal(
+        buildStorageObjectUrl("https://apps.example.test/", userStorageKey(user, "a b")),
+        `https://apps.example.test/v1/storage/objects/users/${user}/a%20b`,
+    );
+    for (const [id, key] of [["", "a"], [" id", "a"], ["a/b", "c"], ["..", "a"], [undefined, "a"], [user, ""], [user, "/a"], [user, "a//b"], [user, "../x"]]) {
+        assert.throws(() => userStorageKey(id, key), Error, `${id} ${key}`);
+    }
+});

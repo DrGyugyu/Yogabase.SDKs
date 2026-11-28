@@ -118,8 +118,15 @@ public sealed record RuntimeHostCurrentState(string? State, long? Sequence, bool
 /// </summary>
 public sealed class YogabaseRuntimeHostException : Exception
 {
-    /// <summary>The one refusal code the contract marks retryable: the member has not reported this Pod incarnation yet.</summary>
+    /// <summary>A refusal code the contract marks retryable: the member has not reported this Pod incarnation yet.</summary>
     internal const string InstancePendingCode = "RUNTIME_HOST_INSTANCE_PENDING";
+
+    /// <summary>
+    /// The other refusal code the contract marks retryable (since 2026-11-26): the call could not be
+    /// completed, so repeat it. Any operation can answer it, with no <c>retryAfterSeconds</c>; a build
+    /// whose compiled runtime-host gate is closed answers it to every call.
+    /// </summary>
+    internal const string UnavailableCode = "RUNTIME_HOST_UNAVAILABLE";
 
     /// <summary>
     /// The code of an exception the client raised itself because no answer, not even the relay's own
@@ -172,6 +179,7 @@ public sealed class YogabaseRuntimeHostException : Exception
         BodyJson = bodyJson;
         RetryAfterSeconds = ParseRetryAfterSeconds(bodyJson);
         IsRetryable = string.Equals(code, InstancePendingCode, StringComparison.Ordinal)
+            || string.Equals(code, UnavailableCode, StringComparison.Ordinal)
             || (int)statusCode == TooManyRequests
             || (int)statusCode == GatewayTimeout;
     }
@@ -198,7 +206,8 @@ public sealed class YogabaseRuntimeHostException : Exception
     /// <summary>
     /// Whether the contract marks this answer as worth repeating. True for
     /// <c>RUNTIME_HOST_INSTANCE_PENDING</c> (503, repeat the identical call after
-    /// <see cref="RetryAfterSeconds"/>), for 429 (the relay already holds its maximum of pending
+    /// <see cref="RetryAfterSeconds"/>), for <c>RUNTIME_HOST_UNAVAILABLE</c> (503, the call could not be
+    /// completed; repeat it, with no hint to wait for), for 429 (the relay already holds its maximum of pending
     /// calls for this Pod and forwarded nothing; retry once one is answered) and for 504 (no answer
     /// arrived within the relay's answer timeout, so the call may or may not have taken effect:
     /// <c>ready</c>, <c>reserve</c>, <c>shutdown</c> and the assignments read can be repeated as they
@@ -209,7 +218,7 @@ public sealed class YogabaseRuntimeHostException : Exception
     /// <see cref="YogabaseRuntimeHostOptions.RequestTimeout"/> ran out first
     /// (<see cref="RequestTimeoutCode"/>), which leaves the call in the same state as a <c>504</c>.
     /// The client itself waits out only <c>RUNTIME_HOST_INSTANCE_PENDING</c>, and only on a heartbeat
-    /// or a ready call.
+    /// or a ready call; the assignment watch tries every retryable answer again on its next poll.
     /// </summary>
     public bool IsRetryable { get; }
 

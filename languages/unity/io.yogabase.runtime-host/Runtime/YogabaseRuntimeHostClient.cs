@@ -50,7 +50,8 @@ namespace Yogabase.Yogabase.RuntimeHost
 /// throw the same exception with the status, the code <c>UNKNOWN</c> and an empty
 /// <see cref="YogabaseRuntimeHostException.BodyJson"/>, and
 /// <see cref="YogabaseRuntimeHostException.IsRetryable"/> says whether the contract marks the
-/// answer worth repeating (429 and 504 yes, 413 no). A call that gets no answer within
+/// answer worth repeating (429 and 504 yes, 413 no; of the coded refusals,
+/// <c>RUNTIME_HOST_INSTANCE_PENDING</c> and <c>RUNTIME_HOST_UNAVAILABLE</c>). A call that gets no answer within
 /// <see cref="YogabaseRuntimeHostOptions.RequestTimeout"/> throws the same exception, with a status
 /// of 0 and the code <see cref="YogabaseRuntimeHostException.RequestTimeoutCode"/>, rather than a
 /// bare cancellation; only the token a caller passes in cancels as
@@ -67,9 +68,11 @@ public sealed class YogabaseRuntimeHostClient : IAsyncDisposable
     /// (within <see cref="YogabaseRuntimeHostOptions.StartupPendingBudget"/>) rather than throw at
     /// once. It means the member's readiness observation for this Pod incarnation has not reached
     /// the Control Plane yet -- a platform timing fact, not a caller error -- and the identical call
-    /// succeeds once that observation arrives. Every other code (for example
+    /// succeeds once that observation arrives. Every other code is thrown immediately: the
+    /// retryable <c>RUNTIME_HOST_UNAVAILABLE</c> with <see cref="YogabaseRuntimeHostException.IsRetryable"/>
+    /// set, for the caller to repeat, and the terminal ones (for example
     /// <c>RUNTIME_HOST_STALE_EPOCH</c>, <c>RUNTIME_HOST_SHUTDOWN_IN_PROGRESS</c>,
-    /// <c>RUNTIME_HOST_TERMINATED</c>) is terminal and is thrown immediately.
+    /// <c>RUNTIME_HOST_TERMINATED</c>) as they are.
     /// </summary>
     private const string InstancePendingCode = YogabaseRuntimeHostException.InstancePendingCode;
 
@@ -322,7 +325,7 @@ public sealed class YogabaseRuntimeHostClient : IAsyncDisposable
     /// </description></item>
     /// <item><description>
     /// A retryable answer (<see cref="YogabaseRuntimeHostException.IsRetryable"/>: the pending
-    /// refusal, <c>429</c>, <c>504</c>, or the client's own request timeout) and a transport fault
+    /// refusal, <c>RUNTIME_HOST_UNAVAILABLE</c>, <c>429</c>, <c>504</c>, or the client's own request timeout) and a transport fault
     /// (<see cref="HttpRequestException"/>, <see cref="IOException"/>) are tried again on the next
     /// tick, silently, with the same resume token.
     /// </description></item>
@@ -515,10 +518,11 @@ public sealed class YogabaseRuntimeHostClient : IAsyncDisposable
     }
 
     // The refusals the document lists for GET /runtime-host/v1/self/assignments, from the relay and
-    // from the Control Plane, other than RUNTIME_HOST_INSTANCE_PENDING (the one retryable code). Each
-    // is terminal for the call that produced it, and a watch that polls again presents the same
-    // token under the same stamp. RUNTIME_HOST_UNAVAILABLE, the closed-gate answer, is not listed
-    // for this route (this build's gate is open) and is reported rather than ended.
+    // from the Control Plane, other than RUNTIME_HOST_INSTANCE_PENDING (retryable). Each is terminal
+    // for the call that produced it, and a watch that polls again presents the same token under the
+    // same stamp. RUNTIME_HOST_UNAVAILABLE, which any operation can answer, is described under the
+    // document's gate extension rather than listed per route; it is retryable, so the watch polls
+    // again silently.
     private static bool IsTerminalForAssignments(YogabaseRuntimeHostException refusal) =>
         refusal.Code is "RUNTIME_HOST_RELAY_INVALID"
             or "RUNTIME_HOST_REQUEST_INVALID"

@@ -27,6 +27,7 @@ export interface WithKeyItemRequestBuilder extends BaseRequestBuilder<WithKeyIte
      * @throws {Problem} error when the service returns a 401 status code
      * @throws {Problem} error when the service returns a 403 status code
      * @throws {Problem} error when the service returns a 409 status code
+     * @throws {Problem} error when the service returns a 413 status code
      * @throws {Problem} error when the service returns a 503 status code
      */
      put(body: ArrayBuffer | undefined, requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<ObjectWriteResult | undefined>;
@@ -70,6 +71,7 @@ export const WithKeyItemRequestBuilderRequestsMetadata: RequestsMetadata = {
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             403: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            413: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             503: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "send",

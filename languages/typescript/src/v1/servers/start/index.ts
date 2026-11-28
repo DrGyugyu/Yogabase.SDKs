@@ -11,7 +11,7 @@ import { type BaseRequestBuilder, type Parsable, type ParsableFactory, type Requ
  */
 export interface StartRequestBuilder extends BaseRequestBuilder<StartRequestBuilder> {
     /**
-     * Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on.
+     * Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on. A start that carries an idempotencyKey the same caller already used for the same start is answered with that start's server as it is now, even when no instance is Ready any more; one whose key was used for a different start, or whose server was since released, is refused 409 with server_idempotency_conflict and allocates nothing.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {Promise<GameServer>}
@@ -20,10 +20,11 @@ export interface StartRequestBuilder extends BaseRequestBuilder<StartRequestBuil
      * @throws {Problem} error when the service returns a 409 status code
      * @throws {Problem} error when the service returns a 429 status code
      * @throws {Problem} error when the service returns a 503 status code
+     * @throws {Problem} error when the service returns a 504 status code
      */
      post(body: GameServerStartRequest, requestConfiguration?: RequestConfiguration<object> | undefined) : Promise<GameServer | undefined>;
     /**
-     * Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on.
+     * Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on. A start that carries an idempotencyKey the same caller already used for the same start is answered with that start's server as it is now, even when no instance is Ready any more; one whose key was used for a different start, or whose server was since released, is refused 409 with server_idempotency_conflict and allocates nothing.
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {RequestInformation}
@@ -47,6 +48,7 @@ export const StartRequestBuilderRequestsMetadata: RequestsMetadata = {
             409: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             503: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
+            504: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
         },
         adapterMethodName: "send",
         responseBodyFactory:  createGameServerFromDiscriminatorValue,

@@ -15,6 +15,7 @@ export interface LoginRequestBuilder extends BaseRequestBuilder<LoginRequestBuil
      * @param body The request body
      * @param requestConfiguration Configuration for the request such as headers, query parameters, and middleware options.
      * @returns {Promise<Problem>}
+     * @throws {Problem} error when the service returns a 400 status code
      * @throws {Problem} error when the service returns a 401 status code
      * @throws {Problem} error when the service returns a 403 status code
      * @throws {Problem} error when the service returns a 429 status code
@@ -40,6 +41,7 @@ export const LoginRequestBuilderRequestsMetadata: RequestsMetadata = {
         uriTemplate: LoginRequestBuilderUriTemplate,
         responseBodyContentType: "application/problem+json",
         errorMappings: {
+            400: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             401: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             403: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,
             429: createProblemFromDiscriminatorValue as ParsableFactory<Parsable>,

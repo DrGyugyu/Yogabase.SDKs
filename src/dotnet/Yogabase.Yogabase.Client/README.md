@@ -58,23 +58,77 @@ the authorize step answers `interactive_login_required`.
 
 - **The user must already exist, and have confirmed their e-mail address.** A user signs up with an e-mail address
   and a password (`Auth.SignUpAsync(email, password)`) and must confirm the address (`Auth.ConfirmEmailAsync`
-  completes the link in the confirmation e-mail) before signing in. A project's gateway runs with open sign-up and
+  completes the link in the confirmation e-mail) before signing in. The link lasts 30 minutes and only sign-up
+  sends one; a user whose link lapsed confirms the address by completing a password reset instead
+  (`Auth.RequestPasswordResetAsync`, then `Auth.CompletePasswordResetAsync` with the token of the reset link, which
+  also lasts 30 minutes and reaches the same mailbox). A project's gateway runs with open sign-up and
   nothing in the product creates an invitation, so `invitationToken` is not needed: only an invite-only mode that
   no installation setting selects reads it (`403 invitation_required`). On an installation with no e-mail transport
   configured, sign-up is a `503 authentication_email_unavailable`; a self-hosted installation can instead set
   `yogabase.authenticationEmail.confirmation: disabled`, and accounts are then created already confirmed. An
   address that already has an account is a `409 account_exists`, and account data the gateway rejects a
-  `400 account_invalid`.
+  `400 account_invalid`. Sign-up shares the credential routes' attempt budget (five a minute per caller address):
+  past it, it is a `429 authentication_rate_limited` that created and mailed nothing.
 - **A refusal is a `YogabaseApiException` with the gateway's code.** `401 invalid_credentials` is a wrong
   password, an unknown account, an unconfirmed e-mail and a locked account alike, never told apart;
   `403 mfa_enrollment_required` (the project requires MFA and the account has none) and
-  `429 authentication_rate_limited`. An account with MFA throws `202 mfa_required`; call again with the
-  authenticator code as `mfaCode`.
+  `429 authentication_rate_limited`. A login or reset request without an address or password is the gateway's
+  `400 credentials_required`; this client refuses an empty one as an `ArgumentException` before sending it. An
+  account with MFA throws `202 mfa_required`; call again with the authenticator code as `mfaCode`, or, for a user
+  who lost the authenticator, call `Auth.SignInWithRecoveryCodeAsync(email, password, recoveryCode)` with one
+  unused recovery code (`400 recovery_code_invalid` for a used or wrong one, `401 mfa_challenge_missing`,
+  `429 authentication_rate_limited`). Each recovery code works once.
+- **Signing out ends the session at the gateway.** `Auth.LogoutAsync()` sends the session's access token as a
+  bearer to `/auth/logout`, which revokes the session's refresh token as well as clearing the identity cookie; the
+  user's other devices stay signed in. When the access token is within a minute of its expiry it is not sent, and
+  the refresh token is revoked at the discovery document's `revocation_endpoint` (`/connect/revoke`, RFC 7009)
+  instead. Only then is the stored session cleared; a refusal of either step throws and keeps it, so the call can
+  be repeated. A gateway from before 2026-11-25 revokes nothing: its refresh token goes on working until it lapses.
+  `Auth.ClearLocalSessionAsync()` forgets the session without telling the gateway.
+- **Other things end a session.** Completing a password reset, enrolling an authenticator and an administrator's
+  MFA reset each end every refresh token the user holds, on every device: the next refresh is
+  `400 invalid_grant`, which ends the stored session, as above. `Auth.ConfirmMfaAsync` renews this client's own
+  session when it held one (at setup or at the confirmation), with the identity cookie the gateway re-issued.
+  Enrolling an authenticator (`SetupMfaAsync` and `ConfirmMfaAsync`) ends every other session of the account at
+  once (2026-11-26): their access tokens are refused with `401` from then on, not at their expiry, so the user's
+  other devices sign in again; a `409 mfa_concurrent_update` from the confirmation means a session could not be
+  ended and MFA stays off. A completed password reset, an administrator's MFA reset, disable or delete of the
+  account (2026-11-26) also end every session it held: the application gateway refuses the access token in hand
+  with `401` from then on, and `Auth.RefreshAsync()` is `400 invalid_grant`, which ends the stored session; sign
+  in again. The realtime gateway refuses that token too: an open connection of an ended session is closed at its
+  next hub call, and otherwise within 30 seconds, by a close whose error is `invalid_token`, which the client
+  raises `Realtime.Closed` with as the session ended and does not reconnect after, and connecting again with
+  it is refused (see [Realtime and the end of a session](#realtime-and-the-end-of-a-session)). An enable after a disable restores no
+  session, and after a delete the password signs in no one: signing up again with the same address makes a new
+  user with a new `Subject`, and the old one's Data API rows and Storage objects stay under the old one. A
+  `409` from `Auth.CompletePasswordResetAsync` means a session could not be ended at that moment and nothing
+  was changed; repeat the call with the same token.
+- **A session belongs to one environment.** The gateway binds an access token to the environment whose gateway
+  issued it, and a sibling environment's gateway refuses it (`401`), so a client signed in at one environment's
+  gateway cannot call another's with that session; this client sends its tokens only to the gateway it was created
+  for. A token issued before gateways began binding tokens (2026-11-26) is refused once with `401` after that
+  upgrade: call `Auth.RefreshAsync()` once and repeat the call, because the refreshed token is bound, and sign in
+  again only if that is refused too.
+- **The session names the user.** A sign-in returns a session whose `Subject` is the user's id: the `sub` of the
+  identity token the token endpoint returns for the `openid` scope, which the bootstrap always grants. The access
+  token is never opened, because the gateway encrypts it for itself. The identity token is held to this client (a
+  signed JWT, the discovered issuer exactly, this client as audience and authorized party) and to the access token
+  beside it (`at_hash`), but its signature is not verified, so `Subject` is for display and correlation, never for
+  authorization. An identity token that fails is `502 id_token_invalid`, and nothing is stored. A refresh keeps the
+  user id and refuses an identity token naming another user the same way. A refresh answer the client refuses
+  (`502 id_token_invalid` or `token_response_invalid`, which includes an answer that is not UTF-8 or is larger than
+  256 KiB) also ends the local session, because the gateway redeemed the refresh token when it answered and would
+  revoke the grant if it came back; sign in again. So does a refresh the gateway refuses as `400 invalid_grant`: the
+  refresh token is invalid, expired, revoked or already redeemed, and no later refresh can succeed. Any other
+  refusal by the gateway, and a refresh it never answers, keeps the session.
 - **A live check.** `LiveSmokeTests` signs in, invokes a function, writes and reads an object and, given a topic,
   receives a realtime message. It is skipped unless `YOGABASE_SMOKE_GATEWAY`, `_PUBLISHABLE_KEY`, `_EMAIL`,
   `_PASSWORD` (an existing, confirmed user without MFA), `_FUNCTION_ID` and `_FUNCTION_VERSION` are set;
   `_TOPIC` adds the realtime step, and `_CA_FILE` names a PEM certificate to trust when the gateway's own is not
-  one the operating system knows (that run used it). It passed on 2026-10-10 against a local installation (the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function) and on 2026-10-12 through the public gateway name of a standing installation, with a fresh throwaway user. The realtime step did not run in either.
+  one the operating system knows (that run used it). It passed on 2026-10-10 against a local installation (the gateway of a throwaway cluster behind a local HTTPS address, a user signed up there, and a released hello function) and on 2026-10-12 through the public gateway name of a standing installation, with a fresh throwaway user. The realtime step did not run in either. Since 2026-11-17 it also checks that the
+  session names the user; that check has not run against an installation yet, so the identity-token checks above
+  have so far met only this suite's own tokens. Its command, from the repository root after a Release build:
+  `dotnet test --project tests/dotnet/Yogabase.Yogabase.Client.Tests -c Release --no-restore --no-build --filter-class Yogabase.Tests.LiveSmokeTests`.
 
 ## Signing in with a provider
 
@@ -169,11 +223,34 @@ contract's verb and path, and on 2026-10-20 the client ran in-process against th
 Data API route code and engine (over a recording executor, not a database). It has not run against
 a live installation.
 
+## Storage
+
+`yogabase.Storage.PutBytesAsync(key, bytes, contentType, idempotencyKey)` (or `PutAsync` with a stream and its
+SHA-256) writes an object and `GetAsync(key)` reads it, through the gateway, as the signed-in user. Objects belong
+to the project, not to a user: every signed-in user of the project reads any key outside `users/`, and a key is
+create-only, so a later write of other bytes is `409 object_conflict`. An upload over the project's largest object
+is refused before its body is read, `413 object_too_large`, and `YogabaseApiException.LimitBytes` names the limit.
+
+The one private place is `users/{sub}/`, where `{sub}` is the signed-in user's id exactly as the token states it
+(the canonical lowercase GUID, which `YogabaseSession.Subject` holds): only that user reads and writes under it.
+
+```csharp
+var session = await yogabase.Auth.GetValidSessionAsync();
+var key = $"users/{session!.Subject}/save-1.json";          // never change its case
+await yogabase.Storage.PutBytesAsync(key, bytes, "application/json", Guid.NewGuid().ToString("N"));
+```
+
+Any other key whose first segment is `users` (`users` itself, a key directly under `users/`, another user's
+`users/{sub}/`, or this user's id in capitals) is `403 key_outside_user_prefix`, and a first segment that is
+`users` in another case or a Unicode compatibility form (`Users`, `USERS`, fullwidth letters) is
+`403 key_user_prefix_ambiguous`; the gateway decides both on the literal key before looking anything up, so the
+answer does not say whether an object exists. This client has no key builder and adds no rule of its own here.
+
 ## Game servers
 
 ```csharp
 var server = await yogabase.Servers.StartAsync("battle");   // after signing in, as above
-var game = server.FindPort("game");                          // game.Endpoint is "node-ip:hostPort"
+var game = server.FindPort("game");                          // game.Endpoint is "host:externalPort"
 ```
 
 `yogabase.Servers` allocates hosted-service instances for the signed-in player against
@@ -188,19 +265,45 @@ the hosted service's canonical id (`[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`); `Custo
 gateway checks it again. A refusal surfaces as `YogabaseApiException` with the gateway's own code:
 `server_none_available`, `server_contended`, `server_not_found`, `server_address_not_observed`,
 `server_stop_not_available`, `server_request_invalid`, `server_authentication_required` or
-`server_unavailable`. The bootstrap document carries no capability identifier for this surface, so
+`server_unavailable`, `server_idempotency_conflict`. The gateway relays each call to the Control Plane the moment it is queued (since
+2026-11-17; before, a call waited about five seconds). `server_unavailable` may be retried, and the contract declares it on all four
+calls: `429` when the gateway already holds 256 waiting calls and shed this one unrelayed, `504` when the Control Plane does not answer
+within 20 seconds, and `503` when the relay itself refused the call. A start answered `504` may still have allocated an instance; the
+gateway gives an unkeyed one back. `409 server_none_available` or `409 server_unavailable` on any call means the Control Plane could not
+resolve this gateway to one environment of the project, which a retry does not change. The bootstrap document carries no capability identifier for this surface, so
 the client does not pretend to know whether an installation enables it — an installation without it
 answers the gateway's own refusal.
 
-`YogabaseServer` and each `YogabaseServerPort` also accept the Agones-shaped typed addresses:
-`Address`, the address a client is handed, and `Addresses`, every typed address observed (`Type` such
-as `Advertised`, `ExternalIP`, `InternalIP` or `PodIP`, and `Address`). The mirrored client document
-declares only the instance's `Address` (optional; omitted, never empty, when no member has observed an
-address for the instance); `Addresses` and the per-port pair are not in it, and `Host` already carries
-the advertised address. This client refuses members it does not know, so each of them is declared here
-and reads as `null` when the answer leaves it out. When present they are checked: at most 16
-addresses, each typed and non-empty, and a stated `Address` among them, or the answer is refused as
-`server_response_invalid`.
+```csharp
+var server = await yogabase.Servers.StartAsync(new YogabaseServerStartRequest
+{
+    Service = "battle",
+    IdempotencyKey = matchId,   // the same start retried under it gets the same server
+});
+var servers = await yogabase.Servers.ListAsync();
+if (servers.Truncated) { /* more instances follow in server-id order; read each by its id */ }
+```
+
+- **A start can be retried safely under an `IdempotencyKey`** (1 to 256 characters, no leading or trailing white
+  space, no control character; checked here first). It belongs to the signed-in player in this environment: the
+  same start repeated under it, through any gateway and after a `504`, gets the server the first one allocated, as
+  it is now. A different start under the same key, or a start after that server was released, is refused
+  `409 server_idempotency_conflict` and allocates nothing; start again under a new key. A key is remembered until
+  24 hours after its server ended. A gateway from before 2026-11-26 refuses a start that carries a key as
+  `400 server_request_invalid`.
+- **The list is bounded** to the first 200 instances by server id and to 65536 bytes of JSON, and lists only the
+  instances the environment still has, other players' included. `ListAsync` returns a `YogabaseServerList` (an
+  `IReadOnlyList<YogabaseServer>`) whose `Truncated` is true exactly when the gateway's
+  `X-Yogabase-List-Truncated: true` header says the bound left some out; any other value of that header is refused
+  as `server_response_invalid`. `GetAsync` still answers an instance the list had no room for, and one that has
+  ended: `Terminated` (until 24 hours after it ended, then `server_not_found`) or its last observed state, always
+  with empty `NetworkPorts` and no `Address`. `StopAsync` on an ended instance still releases the allocation.
+- **An instance has one address.** `YogabaseServer.Address` is the same host every port's `Host` carries, an IP
+  literal or a DNS name of up to 253 characters, and is `null` exactly when `NetworkPorts` is empty. The product
+  sends no typed address list and no per-port address, so `YogabaseServer.Addresses`, `YogabaseServerPort.Address`
+  and `YogabaseServerPort.Addresses` (and the `YogabaseServerAddress` type) are obsolete and always `null` against
+  it. They still compile and are still read and checked if an answer carries them (at most 16, each typed and
+  non-empty, and a stated address among them, or `server_response_invalid`), and will be removed.
 
 ## Background jobs
 
@@ -529,6 +632,46 @@ or for another topic, is refused as `realtime_presence_invalid`. The hub's refus
 
 These are pinned by `RealtimePresenceTests` against a real SignalR hub on loopback that speaks the
 product hub's presence surface; no live installation has run them.
+
+## Realtime and the end of a session
+
+A connection ends when the access token it was opened with expires (15 minutes after it was issued),
+and its subscriptions and tracked presence end with it; nothing sent while it was away is replayed.
+A connection whose session is ended (a sign-out, a completed password reset, an authenticator
+enrolment, an administrator's MFA reset, disable or delete) is closed by the gateway at its next hub
+call, and otherwise within 30 seconds, with SignalR's close message carrying the error
+`invalid_token: The session of this connection has ended.` and no reconnect allowed, and the gateway
+refuses that session's token from then on with `401 invalid_token`. The client names that close and
+that refusal, and stops at them:
+
+- `ConnectAsync`, and every call that connects first, throws `YogabaseApiException` with status 401 and
+  code `YogabaseRealtimeErrors.SessionEnded` (`invalid_token`) when the gateway refuses the token, and
+  also when the session's refresh was refused as `invalid_grant`. A hub call the gateway closes the
+  connection at, and any call still pending when that close arrives, throws the same.
+- The gateway's close of an ended session raises `Realtime.Closed` with the same exception, and the
+  client does not reconnect after it, even were the close to allow one.
+- The automatic reconnect after a dropped transport (at 0, 2, 10 and 30 seconds) ends at that refusal
+  instead of trying again, and `Realtime.Closed` is raised with the same exception.
+- `Realtime.Closed` is raised whenever the connection closes and will not reconnect by itself: with
+  `null` after `DisconnectAsync` and when the gateway closed it without naming an error, with the
+  session-ended exception above, or with the error the connection closed with (a close with any other
+  error is a `HubException`, not the session ended) once the reconnects were spent.
+
+```csharp
+yogabase.Realtime.Closed += async error =>
+{
+    if (error is YogabaseApiException { Code: YogabaseRealtimeErrors.SessionEnded })
+    {
+        await SignInAgainAsync(); // then ConnectAsync and SubscribeAsync again
+    }
+};
+```
+
+Desired subscriptions and tracked topics are kept, so a `ConnectAsync` after a new sign-in subscribes
+and tracks them again. A 401 for any other reason the gateway has (a token of another environment) is
+named the same way. `RealtimeSessionEndTests` pins this against a real SignalR hub on loopback that
+refuses an ended session's negotiation and closes its connection with the product's close message, at
+a hub call and at its sweep, as the product's realtime gateway does; no live installation has run it.
 
 ## Workload delivery
 

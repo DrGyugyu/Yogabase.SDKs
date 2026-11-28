@@ -57,6 +57,7 @@
   },
   "x-yogabase-storage": {
     "capability": "storage",
+    "access": "Objects belong to the project, not to a user: every signed-in user of the project may read any key outside users/, and an object is create-only, so the first write of a key holds it and a later write of other bytes is object_conflict (409). There is no delete on this surface, and an object a function writes through the runtime API is in the same namespace. The one exception is the reserved prefix users/{sub}/, where {sub} is the sub claim of the caller's access token exactly as the token states it (the canonical lowercase GUID): only that signed-in user reaches a key under it (put and get here; the runtime API's write, read, delete and list are held to the same rule). Any other key whose first segment is users (users itself, a key directly under users/, or another user's users/{sub}/) is refused 403 key_outside_user_prefix, and a first segment that is users in another case or Unicode compatibility form (Users, USERS, fullwidth letters) is refused 403 key_user_prefix_ambiguous; both are decided on the literal key before any object is looked up, so the answer is the same whether or not the object exists, and the key-shape refusals (encoding, dot segments, empty segments) apply first. A function runs as the project, not as a user, so it reaches no user's prefix through the runtime API; a runtime listing outside the caller's own users/{sub}/ leaves every users/ key out and hands out no cursor that names one. A request with no access token is answered 401 before any of this.",
     "refusals": "Every refusal from /v1/storage/objects/{key} is application/problem+json with a stable code and a fixed detail sentence naming the cause; the detail never quotes the key, the object, or provider output. The caller, key and namespace checks run before the object is looked up, so those refusals are identical whether or not the object exists; only object_not_found (404) and object_conflict (409) depend on it, and their status already says so. A request the gateway cannot authenticate at all is answered 401 before any storage check runs.",
     "refusalCodes": {
       "put": {
@@ -75,6 +76,8 @@
         "key_traversal_segment": 403,
         "key_must_be_logical": 403,
         "key_reserved_prefix": 403,
+        "key_outside_user_prefix": 403,
+        "key_user_prefix_ambiguous": 403,
         "tenant_required": 403,
         "subject_required": 403,
         "bucket_required": 403,
@@ -82,6 +85,7 @@
         "operation_not_supported": 403,
         "content_type_not_allowed": 403,
         "size_limit_invalid": 403,
+        "object_too_large": 413,
         "content_digest_invalid": 403,
         "idempotency_key_invalid": 403,
         "object_conflict": 409,
@@ -104,6 +108,8 @@
         "key_traversal_segment": 403,
         "key_must_be_logical": 403,
         "key_reserved_prefix": 403,
+        "key_outside_user_prefix": 403,
+        "key_user_prefix_ambiguous": 403,
         "tenant_required": 403,
         "subject_required": 403,
         "bucket_required": 403,
@@ -133,6 +139,7 @@
     "supportedHubProtocols": ["json", "messagepack"],
     "protocolSelection": "client-handshake",
     "clientMethods": ["Subscribe", "Unsubscribe", "InvokeLambda"],
+    "authenticationExpiry": "The gateway ends a connection when the access token it was opened with expires (a project access token lives 15 minutes). Subscriptions and tracked presence live on the connection and end with it. A client that keeps listening reconnects with a fresh access token before or when that happens and repeats its Subscribe and TrackPresence calls; nothing is replayed for the time it was disconnected. A connection whose session is ended (sign-out, an administrator's MFA reset, a disable or delete, a completed password reset, an authenticator enrolment) is closed at its next hub call, and otherwise within 30 seconds. That close is SignalR's close message with the error \"invalid_token: The session of this connection has ended.\" and no reconnect allowed, which also fails a call still pending on the connection, so a client does not reconnect with that session's token.",
     "lambdaIngress": {
       "selection": "signed-artifact-binding",
       "durability": "ysql-queue-or-platform-actor",
@@ -259,12 +266,12 @@
       "maximumCatchUp": 128,
       "maximumAttempts": 16,
       "minimumDeadlineSeconds": 1,
-      "maximumDeadlineSeconds": 86400,
+      "maximumDeadlineSeconds": 3600,
       "maximumIdempotencyKeyLength": 256,
       "maximumManualDeadlineSeconds": 3600,
       "maximumPayloadBytes": 1048576,
       "maximumPayloadBase64Characters": 1398104,
-      "maximumRequestBodyBytes": 8394167
+      "maximumRequestBodyBytes": 8394166
     },
     "concurrency": "A schedule has a version, which changes whenever the schedule does (a write, or the scheduler recording an occurrence), and an instance, which lasts until the schedule is deleted. Both are in the ETag that every read and write answers, \"schedule-v<version>-<instance>\". To create a schedule send If-None-Match: *; to change, delete or run one send the ETag last read as If-Match. A stale ETag, a create of an id that is already held, and an update of a schedule that does not exist are each 412 and change nothing; a request with no precondition is 428; a precondition that is not of this form, both headers together, and the retired expectedVersion and expectedInstanceId query parameters are 400. Because the scheduler advances a recurring schedule's version as it runs, a client that holds its ETag for long finds it stale: read it again.",
     "requestBody": "The whole write body may be at most maximumRequestBodyBytes: the largest compact JSON document a definition can be with its payload at the limit, each character of a string taken as the longest escape a JSON writer may use (six bytes), as x-yogabase-inline-payload explains for the function invoke route. The cron expression and the time zone are bounded at 128 characters each so that this largest document is a real one. A request at the payload limit is therefore accepted however its bytes encode.",
@@ -274,7 +281,7 @@
       "members": ["limitBytes", "maxBodyBytes"],
       "description": "A payload over the limit, or a body over the largest the write takes, is refused with a problem that names both limits in bytes. The status is the same whichever of the two the gateway finds first."
     },
-    "refusals": "Only the 413 carries a code. The other refusals a schedule route makes itself are application/problem+json with a fixed title and no code: 400, 403, 412, 428 and 503. Three 400s name their cause in the problem's detail: a definition that leaves out a policy (which member is missing, and what it may be), an id that does not follow the rule of the scheduleId member (the member, the rule and why), and a body whose id is not the path's. Some answers carry no body: a token the gateway cannot authenticate is 401, a token without the lambda.invoke scope is 403, a schedule that does not exist or is another user's is 404 to a read, a delete and a run, a write that names a function version that is not an admitted Stateless one of the project (or would turn a recurring schedule into a one-shot or the reverse) is 409, a run of a schedule whose function version is no longer an admitted Stateless one is 409 as well, a request body that cannot be read as one JSON object of exactly the documented members is 400, and one that is not JSON is 415. Another user's schedule is never told apart from one that does not exist, except that updating it is 403 and creating a schedule under its id is 412."
+    "refusals": "Only the 413 carries a code. The other refusals a schedule route makes itself are application/problem+json with a fixed title and no code: 400, 403, 412, 428 and 503. Four 400s name their cause in the problem's detail: a definition that leaves out a policy (which member is missing, and what it may be), an id that does not follow the rule of the scheduleId member (the member, the rule and why), a body whose id is not the path's, and a deadlineSeconds outside 1 to 3600 (the member and the bound). Some answers carry no body: a token the gateway cannot authenticate is 401, a token without the lambda.invoke scope is 403, a schedule that does not exist or is another user's is 404 to a read, a delete and a run, a write that names a function version that is not an admitted Stateless one of the project (or would turn a recurring schedule into a one-shot or the reverse) is 409, a run of a schedule whose function version is no longer an admitted Stateless one is 409 as well, a request body that cannot be read as one JSON object of exactly the documented members is 400, and one that is not JSON is 415. Another user's schedule is never told apart from one that does not exist, except that updating it is 403 and creating a schedule under its id is 412."
   },
   "paths": {
     "/v1/client-config/{publishableKey}": {
@@ -310,6 +317,7 @@
           "400": { "$ref": "#/components/responses/Problem" },
           "403": { "$ref": "#/components/responses/Problem" },
           "409": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
           "503": { "$ref": "#/components/responses/Problem" }
         }
       }
@@ -328,6 +336,7 @@
         "responses": {
           "204": { "$ref": "#/components/responses/NoContent" },
           "202": { "$ref": "#/components/responses/Problem" },
+          "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
           "403": { "$ref": "#/components/responses/Problem" },
           "429": { "$ref": "#/components/responses/RateLimited" }
@@ -337,6 +346,7 @@
     "/auth/logout": {
       "post": {
         "operationId": "logoutYogabaseUser",
+        "description": "Clears the interactive sign-in cookie. When the request also carries the session's access token as a bearer, the session ends too: the authorization its tokens belong to is revoked, so its refresh token is refused from then on, and the user's sessions on other devices go on. The access token in hand lapses at its own expiry. Without a bearer only the cookie is cleared; a client that holds a refresh token may also revoke it at the provider metadata's revocation_endpoint.",
         "security": [],
         "responses": {
           "204": { "$ref": "#/components/responses/NoContent" }
@@ -363,7 +373,7 @@
     "/auth/password/reset/request": {
       "post": {
         "operationId": "requestYogabasePasswordReset",
-        "description": "Always returns the same accepted response so account existence and throttling are not disclosed.",
+        "description": "Returns the same accepted response whether or not the address has an account and whether or not the request was throttled, so neither is disclosed. The refusals are the same for every address: 503 with the code authentication_email_unavailable when the project has no authentication-email transport, because a reset link could then never be delivered, and 400 credentials_required for a body without an email address.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -372,14 +382,16 @@
           }
         },
         "responses": {
-          "202": { "$ref": "#/components/responses/NoContent" }
+          "202": { "$ref": "#/components/responses/NoContent" },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
     "/auth/password/reset/complete": {
       "post": {
         "operationId": "completeYogabasePasswordReset",
-        "description": "Consumes the exact user id and one-time token delivered in the authentication-email action.",
+        "description": "Consumes the exact user id and one-time token delivered in the authentication-email action. A completed reset also confirms the account's email address: the reset link reached the mailbox, which is what a confirmation link proves, so an account whose confirmation link lapsed can sign in after resetting its password. A refused reset confirms nothing. A completed reset also signs the account out everywhere: every session it held before is ended, so its refresh tokens and access tokens are refused. 409 means a session could not be ended at that moment and nothing was changed; retry the reset.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -389,7 +401,8 @@
         },
         "responses": {
           "204": { "$ref": "#/components/responses/NoContent" },
-          "400": { "$ref": "#/components/responses/Problem" }
+          "400": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -463,6 +476,7 @@
     "/auth/mfa/recovery/use": {
       "post": {
         "operationId": "useYogabaseRecoveryCode",
+        "description": "Completes a sign-in that answered 202 mfa_required with one unused recovery code in place of an authenticator code, for a user who lost the authenticator. It reads the same short-lived challenge cookie as verifyYogabaseMfa and, on 204, establishes the same interactive session. Each code works once: 400 recovery_code_invalid for a used, wrong or missing code; 401 mfa_challenge_missing without a challenge, or when the account was locked out or lost its confirmation since; 429 authentication_rate_limited past the attempt budget.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -473,7 +487,8 @@
         "responses": {
           "204": { "$ref": "#/components/responses/NoContent" },
           "400": { "$ref": "#/components/responses/Problem" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
         }
       }
     },
@@ -721,6 +736,7 @@
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Problem" },
           "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/ObjectTooLarge" },
           "503": { "$ref": "#/components/responses/Problem" }
         }
       },
@@ -1065,7 +1081,7 @@
     "/v1/servers/start": {
       "post": {
         "operationId": "startYogabaseGameServer",
-        "description": "Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on.",
+        "description": "Allocates one Ready instance of a hosted service to the signed-in player and returns the address to connect to. The Control Plane decides which instance; the gateway relays. A project with no Ready instance carrying an observed address is refused with server_none_available rather than given an address nothing answers on. A start that carries an idempotencyKey the same caller already used for the same start is answered with that start's server as it is now, even when no instance is Ready any more; one whose key was used for a different start, or whose server was since released, is refused 409 with server_idempotency_conflict and allocates nothing.",
         "security": [{ "projectOAuth": [] }],
         "requestBody": {
           "required": true,
@@ -1078,19 +1094,26 @@
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "409": { "$ref": "#/components/responses/Problem" },
-          "429": { "$ref": "#/components/responses/Problem" },
-          "503": { "$ref": "#/components/responses/Problem" }
+          "429": { "$ref": "#/components/responses/GameServerCallShed" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/GameServerCallUnanswered" }
         }
       }
     },
     "/v1/servers": {
       "get": {
         "operationId": "listYogabaseGameServers",
-        "description": "Every instance of the caller's environment as a bare array, ordered by server id. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.",
+        "description": "The instances the caller's environment still has, including those allocated to other callers, as a bare array ordered by server id and bounded to the first 200 and to 65536 bytes of JSON: when the first 200 would be larger than that, the array is the longest run of them, from the first, that fits. A list that left an instance out at either bound says so in its response header X-Yogabase-List-Truncated: true, and a complete list carries no such header; the body is a bare array either way. An instance that has ended is left out: one in state Terminated, and one whose Pod the cluster agent's complete instance report proves gone. GET /v1/servers/{serverId} still answers an ended instance's id, a Terminated one until 24 hours after it ended, and the id of a listed instance the array had no room for. An instance whose address no member has observed is listed with an empty networkPorts rather than omitted or given a composed host.",
         "security": [{ "projectOAuth": [] }],
         "responses": {
           "200": {
             "description": "The instances this caller may see.",
+            "headers": {
+              "X-Yogabase-List-Truncated": {
+                "description": "Sent, as true, exactly when the list left out at least one instance at its bound of 200 items or 65536 bytes; absent when the list is complete. The left-out instances follow the listed ones in server id order, and each is still answered by GET /v1/servers/{serverId}.",
+                "schema": { "type": "string", "const": "true" }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1101,28 +1124,34 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Problem" }
+          "409": { "$ref": "#/components/responses/GameServerEnvironmentUnresolved" },
+          "429": { "$ref": "#/components/responses/GameServerCallShed" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/GameServerCallUnanswered" }
         }
       }
     },
     "/v1/servers/{serverId}": {
       "get": {
         "operationId": "getYogabaseGameServer",
-        "description": "One instance of the caller's environment. A server id from another project is answered exactly as one that does not exist.",
+        "description": "One instance of the caller's environment, including one that has ended and is no longer listed: it answers in state Terminated, or, once the cluster agent's complete instance report proves its Pod gone, in the state last observed for it (Unknown once its lease lapsed), always with an empty networkPorts and no address. An instance in state Terminated is answered so until 24 hours after it ended, and from then on its id is answered exactly as one that does not exist. A server id from another project, and the id of anything that is not a game-server instance, is answered exactly as one that does not exist.",
         "security": [{ "projectOAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ServerId" }],
         "responses": {
           "200": { "$ref": "#/components/responses/GameServer" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "404": { "$ref": "#/components/responses/Problem" },
-          "503": { "$ref": "#/components/responses/Problem" }
+          "409": { "$ref": "#/components/responses/GameServerEnvironmentUnresolved" },
+          "429": { "$ref": "#/components/responses/GameServerCallShed" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/GameServerCallUnanswered" }
         }
       }
     },
     "/v1/servers/{serverId}/stop": {
       "post": {
         "operationId": "stopYogabaseGameServer",
-        "description": "Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available.",
+        "description": "Releases the allocation this caller holds on one instance, returning it to the pool. It is never a deletion: retirement is decided by the environment's own capacity policy, and an instance allocated to a different caller is refused with server_stop_not_available. Stopping an instance that has ended still releases the allocation the caller holds on it and answers the instance in its ended state, with an empty networkPorts and no address; an instance in state Terminated is answered so until 24 hours after it ended, and from then on as one that does not exist, with server_not_found.",
         "security": [{ "projectOAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ServerId" }],
         "responses": {
@@ -1130,7 +1159,9 @@
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "404": { "$ref": "#/components/responses/Problem" },
           "409": { "$ref": "#/components/responses/Problem" },
-          "503": { "$ref": "#/components/responses/Problem" }
+          "429": { "$ref": "#/components/responses/GameServerCallShed" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/GameServerCallUnanswered" }
         }
       }
     }
@@ -1139,6 +1170,7 @@
     "securitySchemes": {
       "projectOAuth": {
         "type": "oauth2",
+        "description": "The project realm's public PKCE client. Refresh tokens rotate: each refresh retires the token presented, and presenting a retired one ends the whole session. A client revokes its refresh token at the provider metadata's revocation_endpoint (/connect/revoke, RFC 7009, with its client_id). An access token is bound to the environment whose gateway minted it: another environment's application or realtime gateway answers it 401, and a token minted before this binding (2026-11-26) is refused once, after which a refresh issues a bound one.",
         "flows": {
           "authorizationCode": {
             "authorizationUrl": "/connect/authorize",
@@ -1323,6 +1355,24 @@
           "application/json": { "schema": { "$ref": "#/components/schemas/GameServer" } }
         }
       },
+      "GameServerCallShed": {
+        "description": "The gateway already holds 256 game-server calls waiting for the Control Plane and shed this one without relaying it. The problem's code is server_unavailable. Nothing was done; a client may retry after a moment.",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
+      "GameServerCallUnanswered": {
+        "description": "The Control Plane did not answer this call within 20 seconds. The problem's code is server_unavailable. A client may retry. The call the gateway gave up on may still be carried out: a start answered this way can have allocated an instance that no answer named. The gateway gives such an instance back: when the Control Plane's late answer to a start it gave up on (or whose caller disconnected) names a server, the gateway relays a stop of that server for the same caller, so a retry does not leave the first instance held. An answer that never reaches the gateway, for example across a gateway restart, cannot be given back, and that instance stays allocated until it is stopped. A start that carried an idempotencyKey is not given back: its retry under the same key is answered with that instance, whether or not the late answer reached the gateway.",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
+      "GameServerEnvironmentUnresolved": {
+        "description": "The Control Plane could not resolve the gateway that took this call to one environment of its project on this cluster, so nothing was read. The problem's code is server_none_available when the cluster hosts no such environment, and server_unavailable when it hosts more than one and the gateway did not say which. Nothing a client sends changes it, and a retry answers the same until the installation is corrected. The start and the stop answer 409 with these two codes for the same reason, beside their own.",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
       "InvocationResult": {
         "description": "Typed invocation outcome. Expected domain failures retain this shape on non-2xx statuses.",
         "content": {
@@ -1385,6 +1435,12 @@
           "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
         }
       },
+      "ObjectTooLarge": {
+        "description": "The upload declares a Content-Length over the largest object this project's storage accepts in one upload, so its body was not read. The problem's code is object_too_large, and limitBytes names the limit in bytes.",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
       "PayloadTooLarge": {
         "description": "The request payload is over the route's payload limit (the inline limit on the function invoke route, the 480 KiB of the actor and workflow routes), or the request body is over the largest the route takes. The problem's code is payload_too_large, and it names both limits in bytes: limitBytes for the payload and maxBodyBytes for the whole body.",
         "content": {
@@ -1435,24 +1491,32 @@
             "additionalProperties": { "type": "string", "maxLength": 1024 },
             "propertyNames": { "maxLength": 64 },
             "description": "Bounded string map recorded on the allocation and carried to the instance. At most 4096 bytes as canonical JSON. It reaches customer code, so it must never carry a credential or another player's identity."
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The caller's key for this start: 1 to 256 characters, with no leading or trailing white space and no control character. It belongs to the signed-in user in the environment of the gateway that took the call: the same user repeating the same start under it is answered with the server the first one allocated, through any gateway and across a gateway restart; a different start of that user under it, and a start under it after that server was released, is refused with server_idempotency_conflict; and another user's use of the same text is that user's own start. A key is remembered until 24 hours after its server ended. Omitted, every start is a new allocation."
           }
         }
       },
       "GameServerPort": {
         "type": "object",
         "additionalProperties": false,
+        "description": "One externally reachable port of an instance. A port has no address of its own: every port of an instance is reached at the instance's one address, which host repeats. No per-port address and no list of typed addresses (Advertised, ExternalIP, InternalIP, PodIP and the like) is sent, on a port or on the instance; the member observes addresses per instance and the Control Plane hands out the one a client dials.",
         "required": ["name", "internalPort", "externalPort", "protocol", "host"],
         "properties": {
           "name": { "type": "string", "minLength": 1, "maxLength": 15 },
           "internalPort": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Port the workload listens on inside its Pod." },
           "externalPort": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Port to connect to on host." },
           "protocol": { "type": "string", "enum": ["tcp", "udp"] },
-          "host": { "type": "string", "minLength": 1, "maxLength": 45, "description": "Node address the member observed. Never composed by the Control Plane." }
+          "host": { "type": "string", "minLength": 1, "maxLength": 253, "description": "The address to dial for this port, as the member observed and signed it: an IP literal or a DNS name, the same value as the instance's address. Never composed by the Control Plane." }
         }
       },
       "GameServer": {
         "type": "object",
         "additionalProperties": false,
+        "description": "One game-server instance as a client sees it: its id, its lifecycle state, its ports and its one address. Nothing else about the instance is sent, and in particular no addresses list.",
         "required": ["serverId", "state", "networkPorts"],
         "properties": {
           "serverId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -1465,13 +1529,13 @@
             "type": "array",
             "maxItems": 16,
             "items": { "$ref": "#/components/schemas/GameServerPort" },
-            "description": "Empty when no member has observed an address for this instance; a client must not connect to such an instance."
+            "description": "Empty when no member has observed an address for this instance, and always empty once the instance has ended (Terminated, or its Pod proven gone), whatever address was observed before; a client must not connect to such an instance."
           },
           "address": {
             "type": "string",
             "minLength": 1,
             "maxLength": 253,
-            "description": "The instance's address in the Agones shape: the same host every networkPorts entry carries, an IP literal or a DNS name. Omitted, never empty, when no member has observed an address for this instance; clients dial host:externalPort as given."
+            "description": "The instance's address in the Agones shape: the same host every networkPorts entry carries, an IP literal or a DNS name. Omitted, never empty, exactly when networkPorts is empty: when no member has observed an address for this instance, or the instance has ended; clients dial host:externalPort as given."
           }
         }
       },
@@ -1761,7 +1825,7 @@
         "additionalProperties": false,
         "required": ["idempotencyKey", "correlationId", "deadline", "mode", "payloadDigest"],
         "properties": {
-          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request. A finished invocation is kept for 24 hours: the same request repeated after that is a new invocation and runs again." },
           "correlationId": { "type": "string", "minLength": 1, "maxLength": 128 },
           "deadline": { "type": "string", "format": "date-time" },
           "mode": { "type": "integer", "format": "int32", "enum": [0, 1] },
@@ -1781,7 +1845,7 @@
         "additionalProperties": false,
         "required": ["idempotencyKey", "correlationId", "deadline", "payloadDigest", "inlinePayloadBase64"],
         "properties": {
-          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request." },
           "correlationId": { "type": "string", "minLength": 1, "maxLength": 128 },
           "deadline": { "type": "string", "format": "date-time", "description": "Must be within 30 seconds of admission." },
           "payloadDigest": { "$ref": "#/components/schemas/Sha256Digest" },
@@ -1806,7 +1870,7 @@
         "additionalProperties": false,
         "required": ["idempotencyKey", "payloadDigest", "inlineInputBase64"],
         "properties": {
-          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request." },
           "payloadDigest": { "$ref": "#/components/schemas/Sha256Digest" },
           "inlineInputBase64": { "type": "string", "contentEncoding": "base64", "maxLength": 655360 }
         }
@@ -1824,7 +1888,7 @@
         "additionalProperties": false,
         "required": ["idempotencyKey", "payloadDigest", "inlinePayloadBase64"],
         "properties": {
-          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The caller's key for this request. It belongs to the signed-in user: the same user repeating the same request under it is answered from the first one, a different request of that user under it is a conflict, and another user's use of the same text is that user's own request." },
           "payloadDigest": { "$ref": "#/components/schemas/Sha256Digest" },
           "inlinePayloadBase64": { "type": "string", "contentEncoding": "base64", "maxLength": 655360 }
         }
@@ -1865,7 +1929,7 @@
       "JobStatus": {
         "type": "string",
         "enum": ["Queued", "Running", "Succeeded", "Failed", "Cancelled", "DeadLettered"],
-        "description": "Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. A failed attempt sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress."
+        "description": "Queued and Running are in progress. Succeeded, Cancelled and DeadLettered are final: nothing about the job changes again. An attempt that fails for a reason a later attempt can outlast (it ran past its time, or the sandbox or the object store failed) sends the job back to Queued for its next attempt, or on to DeadLettered once maxAttempts attempts have started. An attempt that no later attempt can change sends the job straight to DeadLettered whatever attempts remain: above all a function that throws (failureCode lambda_customer_failed), since a function has no way to ask for a retry. Failed names a failed attempt between those two, is never final, and is not a state the ledger records: a client that reads it treats the job as in progress."
       },
       "Job": {
         "type": "object",
@@ -1985,8 +2049,8 @@
             "type": "integer",
             "format": "int32",
             "minimum": 1,
-            "maximum": 86400,
-            "description": "How long an occurrence's invocation has to finish, counted from when the scheduler starts it: the poll that finds the occurrence due, which is a little after its time."
+            "maximum": 3600,
+            "description": "How long an occurrence's invocation has to finish, counted from when the scheduler starts it: the poll that finds the occurrence due, which is a little after its time. An hour at most, as an asynchronous call has; a write with more is 400 and the problem's detail names this member. (Up to 86400 was accepted before 2026-11-25 and never dispatched; a schedule stored with more must be written again, and until then its occurrences end as invocation_deadline_unsupported without running.)"
           },
           "payloadBase64": {
             "type": ["string", "null"],
